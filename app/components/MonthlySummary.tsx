@@ -1112,7 +1112,7 @@ const MonthlySummary: React.FC = () => {
                   {t('summary.totalCardSpend')}
                 </Typography>
                 {foreignCount > 0 && (
-                  <Typography variant="caption" display="block" color="text.secondary">
+                  <Typography variant="caption" sx={{ display: 'block', color: 'text.secondary' }}>
                     {t('summary.foreignExcluded', { count: foreignCount })}
                   </Typography>
                 )}
