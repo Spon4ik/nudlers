@@ -239,6 +239,7 @@ const MonthlySummary: React.FC = () => {
   const [modalData, setModalData] = useState<ModalData | undefined>();
 
   // Card summary for cards display (grouped by last 4 digits)
+  const [foreignCount, setForeignCount] = useState(0);
   const [cardSummary, setCardSummary] = useState<CardSummary[]>([]);
 
   // Sorting
@@ -521,6 +522,7 @@ const MonthlySummary: React.FC = () => {
         interface CardAPIResponse {
           last4digits: string;
           card_expenses: string | number;
+          foreign_count?: string | number;
           bank_income?: string | number;
           bank_expenses?: string | number;
           bank_account_id?: number | null;
@@ -541,7 +543,7 @@ const MonthlySummary: React.FC = () => {
         const cardResult: CardAPIResponse[] = cardResponseData.items || [];
         // Filter to include cards with expenses OR bank activity
         const cards: CardSummary[] = cardResult
-          .filter((c) => Number(c.card_expenses) > 0 || Number(c.bank_expenses) > 0 || Number(c.bank_income) > 0)
+          .filter((c) => Number(c.card_expenses || 0) !== 0 || Number(c.bank_expenses) > 0 || Number(c.bank_income) > 0)
           .map((c) => ({
             last4digits: c.last4digits,
             card_expenses: Number(c.card_expenses),
@@ -559,6 +561,7 @@ const MonthlySummary: React.FC = () => {
             balance_updated_at: c.balance_updated_at || null,
             card_nickname: c.card_nickname || null,
           }));
+        setForeignCount(cardResult.reduce((sum, c) => sum + Number(c.foreign_count || 0), 0));
         setCardSummary(cards);
 
         // Process Bank Accounts (Scraped) vs Credit Cards (Linked)
@@ -620,7 +623,7 @@ const MonthlySummary: React.FC = () => {
 
           // 2. Is it a Credit Card? (Logic: NOT a bank AND has card_expenses)
           // Bank transactions should never be counted as credit cards
-          const isCC = !isBank && cardExpenses > 0;
+          const isCC = !isBank && cardExpenses !== 0;
 
           if (isCC) {
             // It's a card with expenses. Attribute to its linked bank.
@@ -1108,6 +1111,11 @@ const MonthlySummary: React.FC = () => {
                 <Typography variant="overline" sx={{ color: 'text.secondary', fontWeight: 700, letterSpacing: '0.1em', fontSize: '0.65rem' }}>
                   {t('summary.totalCardSpend')}
                 </Typography>
+                {foreignCount > 0 && (
+                  <Typography variant="caption" display="block" color="text.secondary">
+                    {t('summary.foreignExcluded', { count: foreignCount })}
+                  </Typography>
+                )}
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mt: 0.5, mb: 1.5 }}>
                   <Box sx={{
                     width: 44,
@@ -1154,7 +1162,7 @@ const MonthlySummary: React.FC = () => {
                             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 0.25 }}>
                               <LinearProgress
                                 variant="determinate"
-                                value={Math.min((totals.card_expenses / budgetLimit) * 100, 100)}
+                                value={Math.max(0, Math.min((totals.card_expenses / budgetLimit) * 100, 100))}
                                 sx={{
                                   height: 4,
                                   borderRadius: 2,

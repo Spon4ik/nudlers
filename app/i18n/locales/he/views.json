@@ -62,6 +62,7 @@
     "documentTitleSummary": "Nudlers | סיכום",
     "documentTitleRange": "Nudlers | {{start}} - {{end}}",
     "documentTitleMonth": "Nudlers | {{month}} {{year}}",
+    "foreignExcluded": "עסקאות במטבע אחר שלא נכללו בסכום: {{count}}",
     "totalCardSpend": "סה״כ הוצאות באשראי",
     "setBudget": "הגדרת תקציב",
     "setBudgetPlaceholder": "הגדרת תקציב...",
