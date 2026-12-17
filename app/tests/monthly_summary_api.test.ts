@@ -66,6 +66,7 @@ describe('Monthly Summary API Endpoint', () => {
         expect(sql).toContain('THEN -t.price::numeric');
         expect(sql).toContain('t.charged_currency');
         expect(sql).toContain('foreign_count');
+        expect(sql).toContain('FROM spending_transactions t');
     });
 
     describe('Bank Transactions Filtering', () => {

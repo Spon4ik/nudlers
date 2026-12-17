@@ -133,7 +133,7 @@ const handler = createApiHandler({
           COUNT(DISTINCT (t.identifier, t.vendor)) as transaction_count,
           COALESCE(SUM(t.price), 0)::numeric as amount,
           COUNT(*) OVER() as total_count
-        FROM transactions t
+        FROM spending_transactions t
         ${credentialJoin}
         ${whereClause}
         GROUP BY TRIM(t.name)
@@ -149,7 +149,7 @@ const handler = createApiHandler({
           COALESCE(SUM(t.price), 0)::numeric as amount,
           COUNT(*)::integer as count,
           COUNT(*) OVER() as total_count
-        FROM transactions t
+        FROM spending_transactions t
         ${whereClause}
         GROUP BY COALESCE(NULLIF(t.category, ''), 'Uncategorized')
         ORDER BY ${orderClause}
@@ -185,7 +185,7 @@ const handler = createApiHandler({
           co.balance,
           co.balance_updated_at,
           COUNT(*) OVER() as total_count
-        FROM transactions t
+        FROM spending_transactions t
         ${credentialJoin}
         LEFT JOIN vendor_credentials ba ON co.linked_bank_account_id = ba.id
         ${whereClause}
@@ -206,7 +206,7 @@ const handler = createApiHandler({
               ${netSpend}
             ), 0) as card_expenses,
             ${foreignCount} as foreign_count
-          FROM transactions t
+          FROM spending_transactions t
           ${credentialJoin}
           ${whereClause}
           GROUP BY TO_CHAR(t.date, 'YYYY-MM'), t.vendor, vc.nickname
