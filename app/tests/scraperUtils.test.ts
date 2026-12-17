@@ -465,6 +465,16 @@ describe('ScraperUtils', () => {
             expect(mockClient.query).toHaveBeenCalledTimes(1);
         });
 
+        it('keeps Yahav midnight on its Israeli day when integrating both fixes', async () => {
+            mockClient.query.mockResolvedValue({ rows: [] });
+            const date = '2026-07-09T21:00:00.000Z';
+            await insertTransaction(mockClient, { ...mockTransaction, date, processedDate: date },
+                'yahav', '1234', 'ILS', [], false, {}, true);
+            const params = mockClient.query.mock.calls.find(([sql]) => sql.includes('INSERT INTO transactions'))?.[1];
+            expect(params[2]).toBe('2026-07-10');
+            expect(params[7]).toBe('2026-07-10');
+        });
+
         it('should check for existing transaction first', async () => {
             mockClient.query.mockResolvedValue({ rows: [] }); // No existing transaction
 

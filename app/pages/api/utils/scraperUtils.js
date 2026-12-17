@@ -319,7 +319,7 @@ const israelDay = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit'
 });
 
-function isracardDate(value) {
+function israeliCalendarDate(value) {
   if (!value || /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
   return israelDay.format(new Date(value));
 }
@@ -345,8 +345,9 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   } = transaction;
 
   const isIsracard = vendor === 'isracard';
-  const date = isIsracard ? isracardDate(purchase) : purchase;
-  const processedDate = isIsracard ? isracardDate(processing) : processing;
+  const useIsraelDay = isIsracard || vendor === 'yahav';
+  const date = useIsraelDay ? israeliCalendarDate(purchase) : purchase;
+  const processedDate = useIsraelDay ? israeliCalendarDate(processing) : processing;
 
   // Use either top-level or nested installments data
   const finalInstallmentsNumber = transaction.installmentsNumber || installments?.number || null;
@@ -405,7 +406,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
 
   // 2. Identifier & Collision Check
   const txId = identifier || generateTransactionIdentifier(transaction, vendor, accountNumber);
-  const newDateStr = isIsracard ? date : formatLocalDate(new Date(date));
+  const newDateStr = useIsraelDay ? date : formatLocalDate(new Date(date));
 
   let existingTx = null;
   const cachedTx = historyCache?.idMap.get(txId);
