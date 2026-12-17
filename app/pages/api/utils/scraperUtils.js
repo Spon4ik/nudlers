@@ -327,6 +327,7 @@ function israeliCalendarDate(value) {
 /**
  * Insert a transaction into the database
  * @param {boolean} isBank - Whether this is a bank transaction (true) or credit card (false)
+ * @param {Awaited<ReturnType<typeof fetchHistoryCache>> | null} [historyCache] - Vendor transaction cache
  */
 export async function insertTransaction(client, transaction, vendor, accountNumber, defaultCurrency, categorizationRules = [], updateCategoryOnRescrape = false, categoryMappings = {}, isBank = false, billingCycleStartDay = 10, historyCache = null) {
   const {
