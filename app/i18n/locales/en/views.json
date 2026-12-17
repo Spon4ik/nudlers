@@ -62,6 +62,7 @@
     "documentTitleSummary": "Nudlers | Summary",
     "documentTitleRange": "Nudlers | {{start}} - {{end}}",
     "documentTitleMonth": "Nudlers | {{month}} {{year}}",
+    "foreignExcluded": "Transactions excluded from this total because they were billed in another currency: {{count}}",
     "totalCardSpend": "Total Card Spend",
     "setBudget": "Set Budget",
     "setBudgetPlaceholder": "Set Budget...",
