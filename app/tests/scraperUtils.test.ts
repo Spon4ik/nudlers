@@ -405,6 +405,39 @@ describe('ScraperUtils', () => {
             category: null
         };
 
+        it('keeps distinct Isracard vouchers and suppresses replay with a warm cache', async () => {
+            const history = { idMap: new Map(), businessKeys: new Map(), nameToCategory: new Map() };
+            mockClient.query.mockResolvedValue({ rows: [] });
+            const save = (identifier: number, amount: number) => insertTransaction(
+                mockClient, { ...mockTransaction, identifier, chargedAmount: amount, installmentsTotal: 0 },
+                'isracard', '1234', 'ILS', [], false, {}, false, 10, history
+            );
+
+            expect((await save(101, -25)).duplicated).toBe(false);
+            expect((await save(102, -25)).duplicated).toBe(false);
+            expect((await save(103, 25)).duplicated).toBe(false);
+            expect((await save(102, -25)).duplicated).toBe(true);
+            expect(mockClient.query.mock.calls.filter(([sql]) => sql.includes('INSERT INTO transactions'))).toHaveLength(3);
+        });
+
+        it('still checks a matching imported row when a voucher arrives', async () => {
+            mockClient.query.mockResolvedValueOnce({ rows: [] })
+                .mockResolvedValueOnce({ rows: [{ identifier: 'imported', installments_total: 1 }] });
+            const result = await insertTransaction(mockClient, {
+                ...mockTransaction, identifier: 123, installmentsTotal: 0
+            }, 'isracard', '1234', 'ILS');
+            expect(result.duplicated).toBe(true);
+            expect(mockClient.query).toHaveBeenCalledTimes(2);
+            expect(mockClient.query.mock.calls[1][0]).toContain('identifier !~');
+        });
+
+        it.each(['0', 'import-101', '1234567890'])('keeps fallback matching for %s', async (identifier) => {
+            mockClient.query.mockResolvedValue({ rows: [] });
+            await insertTransaction(mockClient, { ...mockTransaction, identifier }, 'isracard', '1234', 'ILS');
+            const match = mockClient.query.mock.calls.find(([sql]) => sql.includes('LOWER(TRIM(name))'));
+            expect(match?.[0]).not.toContain('identifier !~');
+        });
+
         it('should check for existing transaction first', async () => {
             mockClient.query.mockResolvedValue({ rows: [] }); // No existing transaction
 

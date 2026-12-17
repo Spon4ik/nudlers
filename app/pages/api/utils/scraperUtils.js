@@ -476,8 +476,12 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   const currentKey = `${newDateStr}|${normalizedName}|${normalizedPrice.toFixed(2)}|${accountNumber || ''}`;
 
   // 3. Business Key Check
-  let businessMatch = null;
-  if (historyCache?.businessKeys.has(currentKey)) {
+  // Isracard sends a nine-digit voucher parsed as an integer. The ID
+  // lookup above handles replays. A merchant/amount cache hit alone
+  // cannot distinguish two vouchers, so check for fallback rows in SQL.
+  const hasVoucher = vendor === 'isracard' && accountNumber && /^[1-9][0-9]{0,8}$/.test(identifier);
+  const fallbackOnly = hasVoucher ? " AND identifier !~ '^[1-9][0-9]{0,8}$'" : '';
+  if (!hasVoucher && historyCache?.businessKeys.has(currentKey)) {
     const cachedInfo = historyCache.businessKeys.get(currentKey);
     // Cached info doesn't have identifier/total, so we might still need a DB hit if we want to update
     if (finalInstallmentsTotal && (!cachedInfo.installments_total || cachedInfo.installments_total <= 1)) {
@@ -488,7 +492,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   }
 
   const businessKeyCheck = await client.query(
-    `SELECT identifier, category, category_source, installments_total FROM transactions WHERE vendor = $1 AND date = $2 AND LOWER(TRIM(name)) = $3 AND ABS(price) = $4 AND COALESCE(account_number, '') = $5`,
+    `SELECT identifier, category, category_source, installments_total FROM transactions WHERE vendor = $1 AND date = $2 AND LOWER(TRIM(name)) = $3 AND ABS(price) = $4 AND COALESCE(account_number, '') = $5${fallbackOnly}`,
     [vendor, date, normalizedName, normalizedPrice, accountNumber || '']
   );
   if (businessKeyCheck.rows.length > 0) {
@@ -506,7 +510,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   // 4. Installment Logic (Still DB-based as it is rarer and location-sensitive)
   if (finalInstallmentsTotal > 1) {
     const totalMatchCheck = await client.query(
-      `SELECT identifier, category, category_source FROM transactions WHERE vendor = $1 AND ABS(date - $2) <= 1 AND LOWER(TRIM(name)) = $3 AND (ABS(price) = $4 OR ABS(original_amount) = $4) AND (installments_total IS NULL OR installments_total <= 1)`,
+      `SELECT identifier, category, category_source FROM transactions WHERE vendor = $1 AND ABS(date - $2) <= 1 AND LOWER(TRIM(name)) = $3 AND (ABS(price) = $4 OR ABS(original_amount) = $4) AND (installments_total IS NULL OR installments_total <= 1)${fallbackOnly}`,
       [vendor, date, normalizedName, Math.abs(originalAmount || chargedAmount)]
     );
     if (totalMatchCheck.rows.length > 0) {
