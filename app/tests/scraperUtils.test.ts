@@ -406,7 +406,7 @@ describe('ScraperUtils', () => {
         };
 
         it('keeps distinct Isracard vouchers and suppresses replay with a warm cache', async () => {
-            const history = { idMap: new Map(), businessKeys: new Map(), nameToCategory: new Map() };
+            const history = { idMap: new Map(), businessKeys: new Map(), nameToCategory: new Map(), claimed: new Set() };
             mockClient.query.mockResolvedValue({ rows: [] });
             const save = (identifier: number, amount: number) => insertTransaction(
                 mockClient, { ...mockTransaction, identifier, chargedAmount: amount, installmentsTotal: 0 },
@@ -422,7 +422,7 @@ describe('ScraperUtils', () => {
 
         it('still checks a matching imported row when a voucher arrives', async () => {
             mockClient.query.mockResolvedValueOnce({ rows: [] })
-                .mockResolvedValueOnce({ rows: [{ identifier: 'imported', installments_total: 1 }] });
+                .mockResolvedValueOnce({ rows: [{ identifier: 'imported', name: 'TEST TRANSACTION', price: 100, date: '2023-01-01', installments_total: 1 }] });
             const result = await insertTransaction(mockClient, {
                 ...mockTransaction, identifier: 123, installmentsTotal: 0
             }, 'isracard', '1234', 'ILS');
@@ -736,20 +736,128 @@ describe('Isracard waived fees', () => {
     });
 
     it('corrects the same stored fee instead of adding a second row', async () => {
-        const row = { identifier: '123456789', name: 'Synthetic card fee', price: -8.5, date: '2026-08-23', account_number: '1234' };
+        const row = { identifier: '123456789', name: 'Synthetic card fee', price: -8.5, charged_currency: 'ILS', date: '2026-08-23', account_number: '1234' };
         const { result, insert, update } = await store(fee, [row]);
         expect(insert).toHaveLength(0);
         expect(update).toHaveLength(1);
-        expect(update[0][0]).toContain('price = 0');
+        expect(update[0][0]).toContain('price = $1');
+        expect(update[0][1][0]).toBe(0);
         expect(result).toMatchObject({ duplicated: true, updated: true });
         const replay = await store(fee, [{ ...row, price: 0 }]);
         expect([replay.insert.length, replay.update.length]).toEqual([0, 0]);
     });
 
-    it('never overwrites a different card, merchant or amount', async () => {
-        const row = { identifier: '123456789', name: 'Synthetic card fee', price: -8.5, date: '2026-08-23', account_number: '1234' };
-        for (const other of [{ account_number: '9999' }, { name: 'Another shop' }, { price: -9 }, { date: '2026-08-24' }]) {
+    it('never overwrites a different card, day or currency', async () => {
+        const row = { identifier: '123456789', name: 'Synthetic card fee', price: -8.5, charged_currency: 'ILS', date: '2026-08-23', account_number: '1234' };
+        for (const other of [{ account_number: '9999' }, { date: '2026-08-24' }, { charged_currency: 'USD' }]) {
             expect((await store(fee, [{ ...row, ...other }])).update).toHaveLength(0);
+        }
+    });
+});
+
+describe('Isracard voucher identity', () => {
+    const base = {
+        identifier: 123456789, date: '2026-10-19T21:00:00.000Z', processedDate: '2026-11-09T22:00:00.000Z', originalAmount: -100,
+        chargedAmount: -100, originalCurrency: 'ILS', description: 'WL  SYNTHETIC STORE', status: 'completed', type: 'normal'
+    };
+    // A small table: enough SQL to see which rows one or more syncs leave behind.
+    const table = (rows: any[]) => {
+        const stored = rows.map(r => ({ charged_currency: 'ILS', account_number: '1234', installments_number: null, installments_total: null, processed_date: '2026-11-10', ...r }));
+        const query = vi.fn().mockImplementation(async (sql: string, v: any[]) => {
+            if (sql.startsWith('INSERT')) {
+                stored.push({ identifier: String(v[0]), date: v[2], name: v[3], price: v[4], processed_date: v[7], charged_currency: v[10], installments_number: v[13], installments_total: v[14], account_number: v[15] });
+            } else if (sql.startsWith('UPDATE')) {
+                const row = stored.find(r => r.identifier === String(v[v.length - 2]));
+                if (sql.includes('price = $1')) row.price = v[0];
+            } else if (sql.includes('WHERE identifier = $1')) {
+                return { rows: stored.filter(r => r.identifier === String(v[0])) };
+            } else if (sql.includes("identifier !~") && sql.includes('BETWEEN')) {
+                return { rows: stored.filter(r => r.account_number === v[0] && Math.abs(r.price) === v[1] && !/^[1-9][0-9]{0,8}$/.test(r.identifier)) };
+            }
+            return { rows: [] };
+        });
+        const sync = async (...txns: any[]) => {
+            const cache = { idMap: new Map(), businessKeys: new Map(), nameToCategory: new Map(), claimed: new Set() };
+            const results = [];
+            for (const t of txns) results.push(await insertTransaction({ query }, { ...base, ...t }, 'isracard', '1234', t.originalCurrency || 'ILS', [], false, {}, false, 10, cache));
+            return results;
+        };
+        return { stored, sync };
+    };
+    const own = { identifier: '123456789', name: 'WL *SYNTHETIC STORE', price: -100, date: '2026-10-20' };
+    beforeEach(() => { vi.useFakeTimers({ now: new Date('2026-12-18T12:00:00Z') }); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it('recognizes its own voucher under another spelling or a shifted instalment date', async () => {
+        const name = table([own]);
+        await name.sync({}); await name.sync({});
+        expect(name.stored).toHaveLength(1);
+        const plan = table([{ ...own, date: '2026-08-31' }]);
+        await plan.sync({ date: '2026-10-30T22:00:00.000Z', installments: { number: 3, total: 5 } });
+        await plan.sync({ date: '2026-10-30T22:00:00.000Z', installments: { number: 3, total: 5 } });
+        expect(plan.stored).toHaveLength(1);
+    });
+
+    it('updates a changed amount once and reports the old one', async () => {
+        const { stored, sync } = table([own]);
+        const [changed] = await sync({ chargedAmount: -95 });
+        expect(changed).toMatchObject({ duplicated: true, updated: true, oldAmount: -100 });
+        const [replay] = await sync({ chargedAmount: -95 });
+        expect(replay.updated).toBe(false);
+        expect(stored.map(r => r.price)).toEqual([-95]);
+    });
+
+    it.each([
+        ['zero on an open statement', { chargedAmount: -0, processedDate: '2027-01-09T22:00:00.000Z', originalAmount: -95 }],
+        ['missing', { chargedAmount: undefined, originalAmount: -95 }],
+        ['another currency', { chargedAmount: -30, originalCurrency: 'USD' }],
+        ['opposite sign', { chargedAmount: 95 }]
+    ])('keeps the stored amount when the new one is: %s', async (_name, txn) => {
+        const { stored, sync } = table([own]);
+        await sync(txn);
+        expect(stored.map(r => r.price)).toEqual([-100]);
+    });
+
+    it('keeps the same voucher number on another card or day as a separate purchase', async () => {
+        for (const other of [{ account_number: '9999' }, { date: '2025-03-01' }]) {
+            const { stored, sync } = table([{ ...own, ...other }]);
+            await sync({});
+            expect(stored).toHaveLength(2);
+        }
+    });
+
+    it.each([
+        ['MARKET SYNTHETIC גני', 'SYNTHETIC MARKET גני'], ['SYNTHGAMES.COM 4259522   ', 'SYNTHGAMES COM 42595'],
+        ['SYNTHETIC INC.          ', 'SYNTHETIC INC'], ['WL *SYNTHETIC PURCHASE', 'WL  SYNTHETIC PURCHA']
+    ])('matches a statement copy of %s', async (name, description) => {
+        const { stored, sync } = table([{ identifier: 'xlsx-1', name, price: -100, date: '2026-10-20' }]);
+        await sync({ description }); await sync({ description });
+        expect(stored).toHaveLength(1);
+    });
+
+    it('keeps identical purchases: one copy stands for one voucher', async () => {
+        const copy = { name: 'WL SYNTHETIC STORE', price: -100, date: '2026-10-20' };
+        const visits = [{ identifier: 101 }, { identifier: 102 }, { identifier: 103 }];
+        for (const copies of [0, 1, 2, 3]) {
+            const { stored, sync } = table(Array.from({ length: copies }, (_, i) => ({ ...copy, identifier: 'xlsx-' + i })));
+            await sync(...visits); await sync(...visits); await sync(...[...visits].reverse()); await sync(visits[2]);
+            expect(stored).toHaveLength(3);
+        }
+    });
+
+    it('does not take another instalment, merchant or refund for the copy', async () => {
+        const plan = { installments: { number: 3, total: 5 }, date: '2026-10-19T21:00:00.000Z' };
+        const earlier = { identifier: 'xlsx-1', name: 'WL SYNTHETIC STORE', price: -100, date: '2026-08-20', processed_date: '2026-10-10' };
+        const separate = table([earlier]);
+        await separate.sync(plan);
+        expect(separate.stored).toHaveLength(2);
+        const same = table([{ ...earlier, processed_date: '2026-11-10' }]);
+        await same.sync(plan);
+        expect(same.stored).toHaveLength(1);
+        for (const other of [{ name: 'Another shop' }, { price: 100 }]) {
+            const { stored, sync } = table([{ ...earlier, date: '2026-10-20', ...other }]);
+            await sync({});
+            expect(stored).toHaveLength(2);
         }
     });
 });

@@ -366,6 +366,64 @@ function settledAmount(txn, vendor) {
   return isWaivedCharge(txn, vendor) ? 0 : (txn.chargedAmount || txn.originalAmount || 0);
 }
 
+// The library dates instalment n as the purchase date plus n-1 months.
+function addMonths(day, months) {
+  const [year, month, date] = day.split('-').map(Number);
+  const last = new Date(Date.UTC(year, month + months, 0)).getUTCDate();
+  return new Date(Date.UTC(year, month - 1 + months, Math.min(date, last))).toISOString().slice(0, 10);
+}
+
+function storedDay(value) {
+  return value instanceof Date ? formatLocalDate(value) : String(value || '').slice(0, 10);
+}
+
+// The issuer site and its statement files write one merchant differently:
+// punctuation, word order, and a cut after 20 characters.
+function isSameMerchant(a, b) {
+  const words = value => (value || '').normalize('NFKC').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const x = words(a);
+  const y = words(b);
+  if ([...x].sort().join(' ') === [...y].sort().join(' ')) return true;
+  const [short, long] = [x.join(''), y.join('')].sort((m, n) => m.length - n.length);
+  return short.length >= 8 && long.startsWith(short);
+}
+
+function isSameCurrency(a, b) {
+  return (CURRENCY_LABELS.get(a) || a) === (CURRENCY_LABELS.get(b) || b);
+}
+
+const ISRACARD_VOUCHER = /^[1-9][0-9]{0,8}$/;
+
+/**
+ * Find the row of a statement file that shows this voucher. Such rows have no
+ * voucher, so each may stand for only one purchase per sync. Identical
+ * purchases on the same day therefore stay separate.
+ */
+async function findStatementCopy(client, { accountNumber, date, processedDate, amount, description, number, claimed }) {
+  const original = number > 1 ? addMonths(date, 1 - number) : date;
+  const { rows } = await client.query(
+    `SELECT identifier, name, price, date, processed_date, category, category_source, installments_number, installments_total
+     FROM transactions
+     WHERE vendor = 'isracard' AND account_number = $1 AND ABS(price) = $2
+     AND (date = $3 OR date BETWEEN $4::date AND $4::date + 3) AND identifier !~ '^[1-9][0-9]{0,8}$'
+     ORDER BY identifier`,
+    [accountNumber, Math.abs(amount), date, original]
+  );
+  const month = value => storedDay(value).slice(0, 7);
+  const candidates = rows.filter(row => {
+    if (claimed?.has(row.identifier) || Math.sign(row.price) !== Math.sign(amount) || !isSameMerchant(row.name, description)) return false;
+    const day = storedDay(row.date);
+    if (!(number > 1)) return day === date;
+    // Every instalment repeats the purchase date and amount; the bill tells them apart.
+    return (day === date || addMonths(day, number - 1) === date) &&
+      (!row.installments_number || row.installments_number === number) && month(row.processed_date) === month(processedDate);
+  });
+  const name = (description || '').trim().toLowerCase();
+  const match = candidates.find(row => row.name.trim().toLowerCase() === name) || candidates[0];
+  if (match) claimed?.add(match.identifier);
+  return match;
+}
+
 /**
  * Insert a transaction into the database
  * @param {boolean} isBank - Whether this is a bank transaction (true) or credit card (false)
@@ -450,6 +508,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
 
   // 2. Identifier & Collision Check
   const txId = identifier || generateTransactionIdentifier(transaction, vendor, accountNumber);
+  const hasVoucher = isIsracard && Boolean(accountNumber) && ISRACARD_VOUCHER.test(identifier);
   const newDateStr = useIsraelDay ? date : formatLocalDate(new Date(date));
 
   let existingTx = null;
@@ -461,6 +520,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
       name: cachedTx.name,
       account_number: cachedTx.account_number,
       price: cachedTx.price,
+      charged_currency: cachedTx.charged_currency,
       date: cachedTx.date,
       category: cachedTx.category,
       category_source: cachedTx.category_source,
@@ -470,7 +530,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   } else {
     // Cache miss or too old - hit database
     const existing = await client.query(
-      'SELECT identifier, name, price, date, category, category_source, installments_number, installments_total, account_number FROM transactions WHERE identifier = $1 AND vendor = $2',
+      'SELECT identifier, name, price, charged_currency, date, category, category_source, installments_number, installments_total, account_number FROM transactions WHERE identifier = $1 AND vendor = $2',
       [txId, vendor]
     );
     if (existing.rows.length > 0) existingTx = existing.rows[0];
@@ -483,14 +543,12 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     const newPrice = Math.abs(amount);
     const dbDateStr = existingTx.date instanceof Date ? formatLocalDate(existingTx.date) : existingTx.date;
 
-    // The same fee was stored at its list price before the statement closed.
-    if (isWaivedCharge(transaction, vendor) && Number(existingTx.price) !== 0 &&
-      Number(existingTx.price) === Number(originalAmount) && existingTx.account_number === accountNumber &&
-      normalizedDbName === normalizedNewName && dbDateStr === newDateStr) {
-      await client.query('UPDATE transactions SET price = 0 WHERE identifier = $1 AND vendor = $2', [txId, vendor]);
-      if (cachedTx) cachedTx.price = 0;
-      return { success: true, duplicated: true, updated: true, category: existingTx.category, categorySource: existingTx.category_source };
-    }
+    // The issuer gives every billed row its own voucher, instalments included.
+    // On one card and purchase day it is the same row, even if the site now
+    // shows another spelling, a shifted instalment date or a corrected amount.
+    const isSameVoucher = hasVoucher && existingTx.account_number === accountNumber &&
+      (dbDateStr === newDateStr || dbDateStr === new Date(purchase).toISOString().slice(0, 10) ||
+        (finalInstallmentsNumber > 1 && addMonths(dbDateStr, finalInstallmentsNumber - 1) === newDateStr));
 
     // Replaying an existing issuer ID may encounter the old UTC date.
     // Keep the original row without widening the business-key search.
@@ -498,9 +556,9 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
       normalizedDbName === normalizedNewName && Number(existingTx.price) === Number(amount) &&
       dbDateStr === new Date(purchase).toISOString().slice(0, 10);
 
-    const isCollision = (normalizedDbName !== normalizedNewName && !normalizedDbName.includes(normalizedNewName) && !normalizedNewName.includes(normalizedDbName)) ||
+    const isCollision = !isSameVoucher && ((normalizedDbName !== normalizedNewName && !normalizedDbName.includes(normalizedNewName) && !normalizedNewName.includes(normalizedDbName)) ||
       (Math.abs(dbPrice - newPrice) > 0.01) ||
-      (dbDateStr !== newDateStr && !legacyDate);
+      (dbDateStr !== newDateStr && !legacyDate));
 
     if (isCollision) {
       logger.warn({ txId, vendor, dbName: existingTx.name, newName: description }, '[Scraper] Identifier collision! Fallback ID.');
@@ -513,6 +571,18 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     let updateFields = [];
     let updateValues = [];
     let paramIdx = 1;
+
+    // An unknown or not yet billed charge never replaces a stored amount, and
+    // amounts in different currencies are not comparable.
+    const oldAmount = Number(existingTx.price);
+    const isAmountChanged = isSameVoucher && (Boolean(Number(chargedAmount)) || isWaivedCharge(transaction, vendor)) &&
+      Math.abs(oldAmount - amount) > 0.001 && oldAmount * amount >= 0 && isSameCurrency(existingTx.charged_currency, defaultCurrency);
+    if (isAmountChanged) {
+      needsUpdate = true;
+      updateFields.push(`price = $${paramIdx++}`);
+      updateValues.push(amount);
+      if (cachedTx) cachedTx.price = amount;
+    }
 
     // A. Update Category
     if (updateCategoryOnRescrape && finalCategory && finalCategory !== 'N/A' && finalCategory !== '') {
@@ -540,7 +610,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
         `UPDATE transactions SET ${updateFields.join(', ')} WHERE identifier = $${paramIdx++} AND vendor = $${paramIdx++}`,
         updateValues
       );
-      return { success: true, duplicated: true, updated: true, newCategory: finalCategory, categorySource, oldCategory: existingTx.category };
+      return { success: true, duplicated: true, updated: true, newCategory: finalCategory, categorySource, oldCategory: existingTx.category, ...(isAmountChanged && { oldAmount }) };
     }
 
     return { success: true, duplicated: true, updated: false, category: existingTx.category, categorySource: existingTx.category_source };
@@ -554,8 +624,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   // 3. Business Key Check
   // Isracard sends a nine-digit voucher parsed as an integer. The ID
   // lookup above handles replays. A merchant/amount cache hit alone
-  // cannot distinguish two vouchers, so check for fallback rows in SQL.
-  const hasVoucher = vendor === 'isracard' && accountNumber && /^[1-9][0-9]{0,8}$/.test(identifier);
+  // cannot distinguish two vouchers, so look for one unclaimed file row.
   const fallbackOnly = hasVoucher ? " AND identifier !~ '^[1-9][0-9]{0,8}$'" : '';
   if (!hasVoucher && historyCache?.businessKeys.has(currentKey)) {
     const cachedInfo = historyCache.businessKeys.get(currentKey);
@@ -567,10 +636,14 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     }
   }
 
-  const businessKeyCheck = await client.query(
-    `SELECT identifier, category, category_source, installments_total FROM transactions WHERE vendor = $1 AND date = $2 AND LOWER(TRIM(name)) = $3 AND ABS(price) = $4 AND COALESCE(account_number, '') = $5${fallbackOnly}`,
+  const businessKeyCheck = hasVoucher ? { rows: [] } : await client.query(
+    `SELECT identifier, category, category_source, installments_total FROM transactions WHERE vendor = $1 AND date = $2 AND LOWER(TRIM(name)) = $3 AND ABS(price) = $4 AND COALESCE(account_number, '') = $5`,
     [vendor, date, normalizedName, normalizedPrice, accountNumber || '']
   );
+  const statementCopy = hasVoucher && await findStatementCopy(client, {
+    accountNumber, date, processedDate, amount, description, number: finalInstallmentsNumber || 1, claimed: historyCache?.claimed
+  });
+  if (statementCopy) businessKeyCheck.rows.push(statementCopy);
   if (businessKeyCheck.rows.length > 0) {
     const match = businessKeyCheck.rows[0];
     if (finalInstallmentsTotal && (!match.installments_total || match.installments_total <= 1)) {
@@ -622,6 +695,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
         account_number: accountNumber,
         name: description,
         price: finalPrice,
+        charged_currency: defaultCurrency,
         date: newDateStr,
         category: finalCategory,
         category_source: categorySource,
@@ -1448,7 +1522,7 @@ export async function getScrapeRetries(client) {
 async function fetchHistoryCache(client, vendor) {
   try {
     const result = await client.query(
-      `SELECT identifier, name, price, date, category, category_source, account_number, installments_number, installments_total
+      `SELECT identifier, name, price, charged_currency, date, category, category_source, account_number, installments_number, installments_total
        FROM transactions
        WHERE vendor = $1
        AND date >= CURRENT_DATE - INTERVAL '120 days'
@@ -1479,6 +1553,7 @@ async function fetchHistoryCache(client, vendor) {
           account_number: accNum,
           name,
           price: row.price,
+          charged_currency: row.charged_currency,
           date: dateStr,
           ...installmentInfo
         });
@@ -1492,10 +1567,10 @@ async function fetchHistoryCache(client, vendor) {
       }
     }
 
-    return { idMap, businessKeys, nameToCategory };
+    return { idMap, businessKeys, nameToCategory, claimed: new Set() };
   } catch (err) {
     logger.error({ error: err.message, vendor }, '[History Cache] Failed to fetch history');
-    return { idMap: new Map(), businessKeys: new Map(), nameToCategory: new Map() };
+    return { idMap: new Map(), businessKeys: new Map(), nameToCategory: new Map(), claimed: new Set() };
   }
 }
 
@@ -1594,6 +1669,7 @@ export async function processScrapedAccounts({
           isDuplicate: !!insertResult.duplicated && !insertResult.updated,
           isBank: isBank,
           oldCategory: insertResult.oldCategory,
+          oldAmount: insertResult.oldAmount,
           installmentsNumber: txn.installmentsNumber || txn.installments?.number,
           installmentsTotal: txn.installmentsTotal || txn.installments?.total,
           totalAmount: txn.originalAmount
