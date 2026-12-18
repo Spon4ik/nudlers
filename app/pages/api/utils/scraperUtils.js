@@ -319,6 +319,26 @@ const israelDay = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit'
 });
 
+// Issuers sometimes send a currency name or symbol instead of an ISO code,
+// and the currency columns hold three characters. One unknown label must not
+// be guessed or truncated: report it without any transaction detail.
+const CURRENCY_LABELS = {
+  '₪': 'ILS', 'ש"ח': 'ILS', 'שח': 'ILS', NIS: 'ILS',
+  '$': 'USD', 'דולר': 'USD', 'דולר ארה"ב': 'USD',
+  '€': 'EUR', 'אירו': 'EUR', 'יורו': 'EUR'
+};
+
+function currencyCode(label, field) {
+  if (label === undefined || label === null || label === '') return label;
+  const text = String(label).replace(/[\u200e\u200f\u202a-\u202e]/g, '').replace(/״/g, '"').trim();
+  const code = CURRENCY_LABELS[text] || text;
+  if (code.length > 3) {
+    throw new Error(`Unsupported issuer currency label in ${field}: "${text.slice(0, 20)}"`);
+  }
+  if (code !== label) logger.info({ field, label: text.slice(0, 20), code }, '[Scraper] Issuer currency label normalized');
+  return code;
+}
+
 function israeliCalendarDate(value) {
   if (!value || /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
   return israelDay.format(new Date(value));
@@ -334,7 +354,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     date: purchase,
     processedDate: processing,
     originalAmount,
-    originalCurrency,
+    originalCurrency: originalCurrencyLabel,
     chargedAmount,
     description,
     memo,
@@ -344,6 +364,9 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     category: scraperCategory,
     installments
   } = transaction;
+
+  const originalCurrency = currencyCode(originalCurrencyLabel, 'originalCurrency');
+  defaultCurrency = currencyCode(defaultCurrency, 'chargedCurrency');
 
   const isIsracard = vendor === 'isracard';
   const useIsraelDay = isIsracard || vendor === 'yahav';
