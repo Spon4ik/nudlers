@@ -358,7 +358,7 @@ function startOfIsraeliDay(value) {
 function isWaivedCharge(txn, vendor) {
   return vendor === 'isracard' && txn.status === 'completed' && Boolean(txn.processedDate) &&
     txn.chargedAmount !== null && txn.chargedAmount !== undefined && Number(txn.chargedAmount) === 0 &&
-    txn.originalAmount < 0 && txn.originalCurrency === 'ILS' && !(txn.installments || txn.installmentsTotal) &&
+    txn.originalAmount < 0 && isSameCurrency(txn.originalCurrency, 'ILS') && !(txn.installments || txn.installmentsTotal) &&
     israeliCalendarDate(txn.processedDate) <= israelDay.format(new Date());
 }
 
@@ -395,32 +395,35 @@ function isSameCurrency(a, b) {
 const ISRACARD_VOUCHER = /^[1-9][0-9]{0,8}$/;
 
 /**
- * Find the row of a statement file that shows this voucher. Such rows have no
- * voucher, so each may stand for only one purchase per sync. Identical
- * purchases on the same day therefore stay separate.
+ * Find the row of a statement file that shows this voucher and link the two.
+ * A linked row stands for one purchase only, so identical purchases on the
+ * same day stay separate and a later change of amount reaches the right row.
  */
-async function findStatementCopy(client, { accountNumber, date, processedDate, amount, description, number, claimed }) {
-  const original = number > 1 ? addMonths(date, 1 - number) : date;
+async function findStatementCopy(client, { voucher, accountNumber, date, processedDate, amount, description, number, total }) {
+  const isInstallment = total > 1;
+  const original = isInstallment ? addMonths(date, 1 - number) : date;
   const { rows } = await client.query(
     `SELECT identifier, name, price, date, processed_date, category, category_source, installments_number, installments_total
      FROM transactions
      WHERE vendor = 'isracard' AND account_number = $1 AND ABS(price) = $2
-     AND (date = $3 OR date BETWEEN $4::date AND $4::date + 3) AND identifier !~ '^[1-9][0-9]{0,8}$'
+     AND (date = $3 OR date BETWEEN $4::date AND $4::date + 3) AND identifier !~ '^[1-9][0-9]{0,8}$' AND issuer_voucher IS NULL
      ORDER BY identifier`,
     [accountNumber, Math.abs(amount), date, original]
   );
   const month = value => storedDay(value).slice(0, 7);
   const candidates = rows.filter(row => {
-    if (claimed?.has(row.identifier) || Math.sign(row.price) !== Math.sign(amount) || !isSameMerchant(row.name, description)) return false;
+    if (Math.sign(row.price) !== Math.sign(amount) || !isSameMerchant(row.name, description)) return false;
     const day = storedDay(row.date);
-    if (!(number > 1)) return day === date;
+    if (!isInstallment) return day === date;
     // Every instalment repeats the purchase date and amount; the bill tells them apart.
     return (day === date || addMonths(day, number - 1) === date) &&
       (!row.installments_number || row.installments_number === number) && month(row.processed_date) === month(processedDate);
   });
   const name = (description || '').trim().toLowerCase();
   const match = candidates.find(row => row.name.trim().toLowerCase() === name) || candidates[0];
-  if (match) claimed?.add(match.identifier);
+  if (match) {
+    await client.query("UPDATE transactions SET issuer_voucher = $1 WHERE identifier = $2 AND vendor = 'isracard'", [String(voucher), match.identifier]);
+  }
   return match;
 }
 
@@ -529,10 +532,12 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     };
   } else {
     // Cache miss or too old - hit database
-    const existing = await client.query(
-      'SELECT identifier, name, price, charged_currency, date, category, category_source, installments_number, installments_total, account_number FROM transactions WHERE identifier = $1 AND vendor = $2',
-      [txId, vendor]
-    );
+    const columns = 'identifier, name, price, charged_currency, date, category, category_source, installments_number, installments_total, account_number';
+    const existing = hasVoucher ? await client.query(
+      `SELECT ${columns} FROM transactions WHERE vendor = $2 AND (identifier = $1 OR (issuer_voucher = $1 AND account_number = $3))
+       ORDER BY (account_number = $3) DESC NULLS LAST, (identifier = $1) DESC LIMIT 1`,
+      [String(txId), vendor, accountNumber]
+    ) : await client.query(`SELECT ${columns} FROM transactions WHERE identifier = $1 AND vendor = $2`, [txId, vendor]);
     if (existing.rows.length > 0) existingTx = existing.rows[0];
   }
 
@@ -605,7 +610,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     }
 
     if (needsUpdate) {
-      updateValues.push(txId, vendor);
+      updateValues.push(existingTx.identifier, vendor);
       await client.query(
         `UPDATE transactions SET ${updateFields.join(', ')} WHERE identifier = $${paramIdx++} AND vendor = $${paramIdx++}`,
         updateValues
@@ -624,8 +629,8 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   // 3. Business Key Check
   // Isracard sends a nine-digit voucher parsed as an integer. The ID
   // lookup above handles replays. A merchant/amount cache hit alone
-  // cannot distinguish two vouchers, so look for one unclaimed file row.
-  const fallbackOnly = hasVoucher ? " AND identifier !~ '^[1-9][0-9]{0,8}$'" : '';
+  // cannot distinguish two vouchers, so look for one file row without a voucher.
+  const fallbackOnly = hasVoucher ? " AND identifier !~ '^[1-9][0-9]{0,8}$' AND issuer_voucher IS NULL" : '';
   if (!hasVoucher && historyCache?.businessKeys.has(currentKey)) {
     const cachedInfo = historyCache.businessKeys.get(currentKey);
     // Cached info doesn't have identifier/total, so we might still need a DB hit if we want to update
@@ -641,7 +646,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     [vendor, date, normalizedName, normalizedPrice, accountNumber || '']
   );
   const statementCopy = hasVoucher && await findStatementCopy(client, {
-    accountNumber, date, processedDate, amount, description, number: finalInstallmentsNumber || 1, claimed: historyCache?.claimed
+    voucher: identifier, accountNumber, date, processedDate, amount, description, number: finalInstallmentsNumber || 1, total: finalInstallmentsTotal || 1
   });
   if (statementCopy) businessKeyCheck.rows.push(statementCopy);
   if (businessKeyCheck.rows.length > 0) {
@@ -1567,10 +1572,10 @@ async function fetchHistoryCache(client, vendor) {
       }
     }
 
-    return { idMap, businessKeys, nameToCategory, claimed: new Set() };
+    return { idMap, businessKeys, nameToCategory };
   } catch (err) {
     logger.error({ error: err.message, vendor }, '[History Cache] Failed to fetch history');
-    return { idMap: new Map(), businessKeys: new Map(), nameToCategory: new Map(), claimed: new Set() };
+    return { idMap: new Map(), businessKeys: new Map(), nameToCategory: new Map() };
   }
 }
 
