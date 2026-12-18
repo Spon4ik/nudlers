@@ -727,10 +727,12 @@ describe('Isracard waived fees', () => {
 
     it('keeps the listed amount while the statement is still open or the charge is unknown', async () => {
         for (const txn of [{ ...fee, processedDate: '2027-01-09T22:00:00.000Z' }, { ...fee, chargedAmount: undefined },
-            { ...fee, chargedAmount: null }, { ...fee, status: 'pending' }]) {
+            { ...fee, chargedAmount: null }, { ...fee, status: 'pending' }, { ...fee, originalCurrency: 'USD' },
+            { ...fee, installments: { number: 2, total: 5 } }]) {
             expect((await store(txn)).insert[0][1][4]).toBe(-8.5);
         }
         expect((await store(fee, [], 'max')).insert[0][1][4]).toBe(-8.5);
+        expect((await store({ ...fee, originalAmount: 8.5 })).insert[0][1][4]).toBe(8.5);
     });
 
     it('corrects the same stored fee instead of adding a second row', async () => {

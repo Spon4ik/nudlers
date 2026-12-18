@@ -352,11 +352,13 @@ function startOfIsraeliDay(value) {
   return israelDay.format(summer) === day ? summer : new Date(`${day}T00:00:00+02:00`);
 }
 
-// On a closed statement a zero charge is a real amount: the issuer waived the
-// fee. Elsewhere zero can mean "not billed yet", so the listed amount stays.
+// On a closed statement a zero charge for a plain shekel debit means the issuer
+// waived it. For foreign purchases, instalments and refunds, or on an open
+// statement, zero can mean "not billed yet", so the listed amount stays.
 function isWaivedCharge(txn, vendor) {
   return vendor === 'isracard' && txn.status === 'completed' && Boolean(txn.processedDate) &&
     txn.chargedAmount !== null && txn.chargedAmount !== undefined && Number(txn.chargedAmount) === 0 &&
+    txn.originalAmount < 0 && txn.originalCurrency === 'ILS' && !(txn.installments || txn.installmentsTotal) &&
     israeliCalendarDate(txn.processedDate) <= israelDay.format(new Date());
 }
 
