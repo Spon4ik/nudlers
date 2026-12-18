@@ -675,7 +675,7 @@ describe('Issuer currency labels', () => {
     const insert = async (originalCurrency: string | undefined, defaultCurrency = originalCurrency || 'ILS') => {
         const query = vi.fn().mockResolvedValue({ rows: [] });
         await insertTransaction({ query }, { ...base, originalCurrency }, 'isracard', '1234', defaultCurrency);
-        const call = query.mock.calls.find(([sql]: [string]) => sql.includes('INSERT INTO transactions'))!;
+        const call = query.mock.calls.find((call: any[]) => call[0].includes('INSERT INTO transactions'))!;
         return call[1].slice(9, 11);
     };
 
