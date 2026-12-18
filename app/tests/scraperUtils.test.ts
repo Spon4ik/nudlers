@@ -689,6 +689,14 @@ describe('Issuer currency labels', () => {
         expect(await insert(undefined)).toEqual([undefined, 'ILS']);
     });
 
+    it('still skips a row that is already stored, whatever its label', async () => {
+        const query = vi.fn().mockResolvedValue({ rows: [{ identifier: '123456789', vendor: 'isracard', date: '2026-08-15',
+            name: 'Synthetic airline', price: -10, category: 'Travel', status: 'completed', account_number: '1234' }] });
+        const result = await insertTransaction({ query }, { ...base, originalCurrency: 'constructor' }, 'isracard', '1234', 'constructor');
+        expect(result.duplicated).toBe(true);
+        await expect(insert('constructor')).rejects.toThrow('Unsupported issuer currency label');
+    });
+
     it('names the field and label, but no transaction detail, when a label is unknown', async () => {
         const error: Error = await insert('Unknown money').catch(e => e);
         expect(error.message).toBe('Unsupported issuer currency label in originalCurrency: "Unknown money"');

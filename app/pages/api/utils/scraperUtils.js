@@ -322,16 +322,16 @@ const israelDay = new Intl.DateTimeFormat('sv-SE', {
 // Issuers sometimes send a currency name or symbol instead of an ISO code,
 // and the currency columns hold three characters. One unknown label must not
 // be guessed or truncated: report it without any transaction detail.
-const CURRENCY_LABELS = {
-  '₪': 'ILS', 'ש"ח': 'ILS', 'שח': 'ILS', NIS: 'ILS',
-  '$': 'USD', 'דולר': 'USD', 'דולר ארה"ב': 'USD',
-  '€': 'EUR', 'אירו': 'EUR', 'יורו': 'EUR'
-};
+const CURRENCY_LABELS = new Map([
+  ['₪', 'ILS'], ['ש"ח', 'ILS'], ['שח', 'ILS'], ['NIS', 'ILS'],
+  ['$', 'USD'], ['דולר', 'USD'], ['דולר ארה"ב', 'USD'],
+  ['€', 'EUR'], ['אירו', 'EUR'], ['יורו', 'EUR']
+]);
 
 function currencyCode(label, field) {
   if (label === undefined || label === null || label === '') return label;
   const text = String(label).replace(/[\u200e\u200f\u202a-\u202e]/g, '').replace(/״/g, '"').trim();
-  const code = CURRENCY_LABELS[text] || text;
+  const code = CURRENCY_LABELS.get(text) || text;
   if (code.length > 3) {
     throw new Error(`Unsupported issuer currency label in ${field}: "${text.slice(0, 20)}"`);
   }
@@ -354,7 +354,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     date: purchase,
     processedDate: processing,
     originalAmount,
-    originalCurrency: originalCurrencyLabel,
+    originalCurrency,
     chargedAmount,
     description,
     memo,
@@ -364,9 +364,6 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     category: scraperCategory,
     installments
   } = transaction;
-
-  const originalCurrency = currencyCode(originalCurrencyLabel, 'originalCurrency');
-  defaultCurrency = currencyCode(defaultCurrency, 'chargedCurrency');
 
   const isIsracard = vendor === 'isracard';
   const useIsraelDay = isIsracard || vendor === 'yahav';
@@ -586,7 +583,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   try {
     await client.query(
       `INSERT INTO transactions (identifier, vendor, date, name, price, category, type, processed_date, original_amount, original_currency, charged_currency, memo, status, installments_number, installments_total, account_number, category_source, rule_matched, transaction_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) ON CONFLICT (identifier, vendor) DO NOTHING`,
-      [txId, vendor, date, description || '', finalPrice, finalCategory, type, finalProcessedDate, originalAmount, originalCurrency, defaultCurrency, memo, status || 'completed', finalInstallmentsNumber, finalInstallmentsTotal, accountNumber, categorySource, ruleDetails, transactionType]
+      [txId, vendor, date, description || '', finalPrice, finalCategory, type, finalProcessedDate, originalAmount, currencyCode(originalCurrency, 'originalCurrency'), currencyCode(defaultCurrency, 'chargedCurrency'), memo, status || 'completed', finalInstallmentsNumber, finalInstallmentsTotal, accountNumber, categorySource, ruleDetails, transactionType]
     );
     if (historyCache) {
       historyCache.idMap.set(txId, {
