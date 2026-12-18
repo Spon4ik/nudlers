@@ -783,6 +783,18 @@ export async function stopAllScrapers(client) {
   }
 }
 
+const israelDay = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit'
+});
+
+// Isracard purchases carry Israeli midnight. A start later that day, or
+// midnight UTC, would silently drop every purchase of the first day.
+function startOfIsraeliDay(value) {
+  const day = israelDay.format(value);
+  const summer = new Date(`${day}T00:00:00+03:00`);
+  return israelDay.format(summer) === day ? summer : new Date(`${day}T00:00:00+02:00`);
+}
+
 /**
  * Runs the scraper directly in the main process
  * @param {any} client - DB Client (optional, required for smart scraping)
@@ -795,12 +807,13 @@ export async function runScraper(client, scraperOptions, credentials, onProgress
   logger.info({ companyId: scraperOptions.companyId }, '[Scraper] Starting Direct Scrape');
 
   // Fix non-serializable options
-  const startDate = new Date(scraperOptions.startDate);
+  const requestedStart = new Date(scraperOptions.startDate);
   const logRequests = scraperOptions.logRequests ?? false;
   const isRateLimited = scraperOptions.isRateLimited ?? false;
 
   // Check if we should use smart scraping for Isracard/Amex
   const isSmartVendor = ['isracard', 'amex'].includes(scraperOptions.companyId);
+  const startDate = isSmartVendor && !isNaN(requestedStart.getTime()) ? startOfIsraeliDay(requestedStart) : requestedStart;
 
   // For these vendors, we ALWAYS want to use the 3-phase smart scraping to avoid blocking
   // and ensure categories are fetched efficiently. We ignore the generic setting for them.
