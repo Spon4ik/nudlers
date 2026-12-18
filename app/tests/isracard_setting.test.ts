@@ -112,4 +112,26 @@ describe('Isracard Scrape Setting', () => {
         // Since we mock query to return [], Phase 2 will mark everything as needing API calls,
         // but if Phase 3 is disabled, it won't attempt to call fetchCategoryFromIsracard (which calls page.evaluate)
     });
+
+    it.each([
+        ['a typed date', '2026-12-02', '2026-12-01T22:00:00.000Z'],
+        ['days back from now', '2026-11-03T15:56:20.275Z', '2026-11-02T22:00:00.000Z'],
+        ['summer time', '2026-07-21T16:45:20.000Z', '2026-07-20T21:00:00.000Z'],
+        ['late evening in UTC', '2026-07-20T22:30:00.000Z', '2026-07-20T21:00:00.000Z'],
+        ['the day clocks change', '2026-10-25T12:00:00.000Z', '2026-10-24T21:00:00.000Z']
+    ])('includes purchases from the first requested day: %s', async (_name, startDate, midnight) => {
+        mockClient.query.mockResolvedValue({ rows: [] });
+        mockScraper.scrape.mockResolvedValueOnce({ success: true, accounts: [] });
+        await runScraper(mockClient, { companyId: 'isracard', startDate }, {}, null);
+        const passed = (israeliBankScrapers.createScraper as any).mock.lastCall[0].startDate;
+        // The issuer's purchases carry Israeli midnight and the library drops anything earlier than the start.
+        expect(passed.toISOString()).toBe(midnight);
+    });
+
+    it('does not change the start for other providers', async () => {
+        mockClient.query.mockResolvedValue({ rows: [] });
+        mockScraper.scrape.mockResolvedValueOnce({ success: true, accounts: [] });
+        await runScraper(mockClient, { companyId: 'yahav', startDate: '2026-12-02T10:00:00.000Z' }, {}, null);
+        expect((israeliBankScrapers.createScraper as any).mock.lastCall[0].startDate.toISOString()).toBe('2026-12-02T10:00:00.000Z');
+    });
 });

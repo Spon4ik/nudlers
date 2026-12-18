@@ -344,6 +344,26 @@ function israeliCalendarDate(value) {
   return israelDay.format(new Date(value));
 }
 
+// Isracard purchases carry Israeli midnight. A start later that day, or
+// midnight UTC, would silently drop every purchase of the first day.
+function startOfIsraeliDay(value) {
+  const day = israelDay.format(value);
+  const summer = new Date(`${day}T00:00:00+03:00`);
+  return israelDay.format(summer) === day ? summer : new Date(`${day}T00:00:00+02:00`);
+}
+
+// On a closed statement a zero charge is a real amount: the issuer waived the
+// fee. Elsewhere zero can mean "not billed yet", so the listed amount stays.
+function isWaivedCharge(txn, vendor) {
+  return vendor === 'isracard' && txn.status === 'completed' && Boolean(txn.processedDate) &&
+    txn.chargedAmount !== null && txn.chargedAmount !== undefined && Number(txn.chargedAmount) === 0 &&
+    israeliCalendarDate(txn.processedDate) <= israelDay.format(new Date());
+}
+
+function settledAmount(txn, vendor) {
+  return isWaivedCharge(txn, vendor) ? 0 : (txn.chargedAmount || txn.originalAmount || 0);
+}
+
 /**
  * Insert a transaction into the database
  * @param {boolean} isBank - Whether this is a bank transaction (true) or credit card (false)
@@ -369,6 +389,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   const useIsraelDay = isIsracard || vendor === 'yahav';
   const date = useIsraelDay ? israeliCalendarDate(purchase) : purchase;
   const processedDate = useIsraelDay ? israeliCalendarDate(processing) : processing;
+  const amount = settledAmount(transaction, vendor);
 
   // Use either top-level or nested installments data
   const finalInstallmentsNumber = transaction.installmentsNumber || installments?.number || null;
@@ -457,13 +478,22 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     const normalizedDbName = (existingTx.name || '').trim().toLowerCase();
     const normalizedNewName = (description || '').trim().toLowerCase();
     const dbPrice = Math.abs(existingTx.price || 0);
-    const newPrice = Math.abs(chargedAmount || originalAmount || 0);
+    const newPrice = Math.abs(amount);
     const dbDateStr = existingTx.date instanceof Date ? formatLocalDate(existingTx.date) : existingTx.date;
+
+    // The same fee was stored at its list price before the statement closed.
+    if (isWaivedCharge(transaction, vendor) && Number(existingTx.price) !== 0 &&
+      Number(existingTx.price) === Number(originalAmount) && existingTx.account_number === accountNumber &&
+      normalizedDbName === normalizedNewName && dbDateStr === newDateStr) {
+      await client.query('UPDATE transactions SET price = 0 WHERE identifier = $1 AND vendor = $2', [txId, vendor]);
+      if (cachedTx) cachedTx.price = 0;
+      return { success: true, duplicated: true, updated: true, category: existingTx.category, categorySource: existingTx.category_source };
+    }
 
     // Replaying an existing issuer ID may encounter the old UTC date.
     // Keep the original row without widening the business-key search.
     const legacyDate = isIsracard && identifier && accountNumber && existingTx.account_number === accountNumber &&
-      normalizedDbName === normalizedNewName && Number(existingTx.price) === Number(chargedAmount || originalAmount || 0) &&
+      normalizedDbName === normalizedNewName && Number(existingTx.price) === Number(amount) &&
       dbDateStr === new Date(purchase).toISOString().slice(0, 10);
 
     const isCollision = (normalizedDbName !== normalizedNewName && !normalizedDbName.includes(normalizedNewName) && !normalizedNewName.includes(normalizedDbName)) ||
@@ -515,8 +545,8 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   }
 
   const normalizedName = (description || '').trim().toLowerCase();
-  const normalizedPrice = Math.abs(chargedAmount || originalAmount || 0);
-  const finalPrice = chargedAmount || originalAmount || 0;
+  const normalizedPrice = Math.abs(amount);
+  const finalPrice = amount;
   const currentKey = `${newDateStr}|${normalizedName}|${normalizedPrice.toFixed(2)}|${accountNumber || ''}`;
 
   // 3. Business Key Check
@@ -844,12 +874,13 @@ export async function runScraper(client, scraperOptions, credentials, onProgress
   logger.info({ companyId: scraperOptions.companyId }, '[Scraper] Starting Direct Scrape');
 
   // Fix non-serializable options
-  const startDate = new Date(scraperOptions.startDate);
+  const requestedStart = new Date(scraperOptions.startDate);
   const logRequests = scraperOptions.logRequests ?? false;
   const isRateLimited = scraperOptions.isRateLimited ?? false;
 
   // Check if we should use smart scraping for Isracard/Amex
   const isSmartVendor = ['isracard', 'amex'].includes(scraperOptions.companyId);
+  const startDate = isSmartVendor && !isNaN(requestedStart.getTime()) ? startOfIsraeliDay(requestedStart) : requestedStart;
 
   // For these vendors, we ALWAYS want to use the 3-phase smart scraping to avoid blocking
   // and ensure categories are fetched efficiently. We ignore the generic setting for them.
@@ -1550,7 +1581,7 @@ export async function processScrapedAccounts({
 
         const reportItem = {
           description: txn.description,
-          amount: txn.chargedAmount || txn.originalAmount,
+          amount: settledAmount(txn, companyId),
           currency: txn.chargedCurrency || txn.originalCurrency || 'ILS',
           date: txn.date,
           category: insertResult.newCategory || insertResult.category || (insertResult.duplicated ? (txn.category || 'Uncategorized') : 'Uncategorized'),

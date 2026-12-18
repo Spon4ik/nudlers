@@ -703,6 +703,55 @@ describe('Issuer currency labels', () => {
     });
 });
 
+describe('Isracard waived fees', () => {
+    const fee = {
+        identifier: 123456789, date: '2026-08-22T21:00:00.000Z', processedDate: '2026-09-19T21:00:00.000Z',
+        originalAmount: -8.5, chargedAmount: -0, originalCurrency: 'ILS', description: 'Synthetic card fee',
+        status: 'completed', type: 'normal'
+    };
+    const store = async (txn: object, existing: object[] = [], vendor = 'isracard') => {
+        const query = vi.fn().mockImplementation(async (sql: string, values: any[]) => ({
+            rows: sql.startsWith('SELECT identifier, name, price') && values[0] === fee.identifier ? existing : [] }));
+        const result = await insertTransaction({ query }, txn, vendor, '1234', 'ILS');
+        const calls = (text: string) => query.mock.calls.filter((c: any[]) => c[0].includes(text));
+        return { result, insert: calls('INSERT INTO transactions'), update: calls('UPDATE transactions') };
+    };
+    beforeEach(() => { vi.useFakeTimers({ now: new Date('2026-12-18T12:00:00Z') }); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    it('stores a fee the issuer charged at zero as zero and keeps its list price', async () => {
+        const { insert } = await store(fee);
+        expect(insert[0][1][4]).toBe(0);
+        expect(insert[0][1][8]).toBe(-8.5);
+    });
+
+    it('keeps the listed amount while the statement is still open or the charge is unknown', async () => {
+        for (const txn of [{ ...fee, processedDate: '2027-01-09T22:00:00.000Z' }, { ...fee, chargedAmount: undefined },
+            { ...fee, chargedAmount: null }, { ...fee, status: 'pending' }]) {
+            expect((await store(txn)).insert[0][1][4]).toBe(-8.5);
+        }
+        expect((await store(fee, [], 'max')).insert[0][1][4]).toBe(-8.5);
+    });
+
+    it('corrects the same stored fee instead of adding a second row', async () => {
+        const row = { identifier: '123456789', name: 'Synthetic card fee', price: -8.5, date: '2026-08-23', account_number: '1234' };
+        const { result, insert, update } = await store(fee, [row]);
+        expect(insert).toHaveLength(0);
+        expect(update).toHaveLength(1);
+        expect(update[0][0]).toContain('price = 0');
+        expect(result).toMatchObject({ duplicated: true, updated: true });
+        const replay = await store(fee, [{ ...row, price: 0 }]);
+        expect([replay.insert.length, replay.update.length]).toEqual([0, 0]);
+    });
+
+    it('never overwrites a different card, merchant or amount', async () => {
+        const row = { identifier: '123456789', name: 'Synthetic card fee', price: -8.5, date: '2026-08-23', account_number: '1234' };
+        for (const other of [{ account_number: '9999' }, { name: 'Another shop' }, { price: -9 }, { date: '2026-08-24' }]) {
+            expect((await store(fee, [{ ...row, ...other }])).update).toHaveLength(0);
+        }
+    });
+});
+
 describe('Transaction Type Handling', () => {
     // These tests validate the vendor classification
 
