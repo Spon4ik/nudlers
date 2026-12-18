@@ -758,7 +758,9 @@ export async function claimCardOwnership(client, accountNumber, vendor, credenti
       `INSERT INTO card_ownership (vendor, account_number, credential_id)
        VALUES ($1, $2, $3)
        ON CONFLICT (vendor, account_number) 
-       DO UPDATE SET credential_id = $3`,
+       DO UPDATE SET credential_id = $3,
+         balance_updated_at = CASE WHEN EXCLUDED.vendor = 'yahav' THEN NULL
+                                   ELSE card_ownership.balance_updated_at END`,
       [vendor, accountNumber, credentialId]
     );
   }

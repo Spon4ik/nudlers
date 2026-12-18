@@ -130,6 +130,8 @@
     "errorGeneric": "אירעה שגיאה"
   },
   "projection": {
+    "missingBalance": "אין תחזית. יש לסנכרן את יתרות הבנק.",
+    "loadFailed": "טעינת התחזית נכשלה.",
     "title": "תחזית פיננסית",
     "description": "תחזית יתרה ל-30 יום ותנועות מתוזמנות",
     "horizonLabel": "ימים קדימה",

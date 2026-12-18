@@ -130,6 +130,8 @@
     "errorGeneric": "An error occurred"
   },
   "projection": {
+    "missingBalance": "Forecast unavailable. Sync your bank to obtain a balance for every visible bank account.",
+    "loadFailed": "Could not load the forecast. Try again.",
     "title": "Financial Forecast",
     "description": "30-day balance projection and scheduled movements",
     "horizonLabel": "Days ahead",
