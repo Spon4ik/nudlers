@@ -753,8 +753,23 @@ export async function checkCardOwnership(client, accountNumber, vendor, currentC
  * @param {string} vendor
  * @param {number} credentialId
  * @param {number | null} [balance]
+ * @param {Array<{date: string}>} [txns]
  */
-export async function claimCardOwnership(client, accountNumber, vendor, credentialId, balance = null) {
+export async function claimCardOwnership(client, accountNumber, vendor, credentialId, balance = null, txns = []) {
+  if (vendor === 'yahav' && balance !== null) {
+    const dates = Array.isArray(txns) ? txns.map(t => israeliCalendarDate(t.date)) : [];
+    if (dates.length && dates.every(Boolean) && Number.isFinite(balance)) {
+      await client.query(
+        `INSERT INTO card_ownership (vendor, account_number, credential_id, balance, balance_updated_at, balance_posted_through)
+         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, $5)
+         ON CONFLICT (vendor, account_number) DO UPDATE SET credential_id = $3, balance = $4,
+           balance_updated_at = CURRENT_TIMESTAMP, balance_posted_through = $5`,
+        [vendor, accountNumber, credentialId, balance, dates.sort().at(-1)]
+      );
+      return;
+    }
+    balance = null;
+  }
   // Insert or update card ownership
   if (balance !== null) {
     await client.query(
@@ -1643,7 +1658,7 @@ export async function processScrapedAccounts({
         continue;
       }
 
-      await claimCardOwnership(client, account.accountNumber, companyId, credentialId, account.balance);
+      await claimCardOwnership(client, account.accountNumber, companyId, credentialId, account.balance, account.txns);
 
       if (!account.txns || !Array.isArray(account.txns)) {
         logger.warn({

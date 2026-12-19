@@ -30,6 +30,18 @@ describe('Account Balance Storage', () => {
     });
 
     describe('claimCardOwnership', () => {
+        it('stores the latest Israeli posting day regardless of row order', async () => {
+            await claimCardOwnership(mockClient, '1234', 'yahav', 1, 0,
+                [{ date: '2026-11-30T22:00:00Z' }, { date: '2026-11-29' }]);
+            expect(mockClient.query).toHaveBeenCalledWith(expect.stringContaining('balance_posted_through'),
+                ['yahav', '1234', 1, 0, '2026-12-01']);
+        });
+
+        it('withholds a Yahav balance with no dated rows', async () => {
+            await claimCardOwnership(mockClient, '1234', 'yahav', 1, 110, []);
+            expect(mockClient.query).toHaveBeenCalledWith(expect.stringContaining('THEN NULL'), ['yahav', '1234', 1]);
+        });
+
         it('should store balance when provided', async () => {
             await claimCardOwnership(mockClient, '1234', 'hapoalim', 1, 5000.5);
 

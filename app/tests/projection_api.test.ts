@@ -73,6 +73,13 @@ describe('Projection API', () => {
         expect(mockClient.release).toHaveBeenCalled();
     });
 
+    it.each([false, null, undefined, true])('checks the recorded Yahav cutoff %s', async cutoff_matches => {
+        mockClient.query.mockResolvedValueOnce({ rows: [{ vendor: 'yahav', account_number: '123', balance: 0, balance_updated_at: new Date(), cutoff_matches }] })
+            .mockResolvedValue({ rows: [] });
+        await handler(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(cutoff_matches ? 200 : 409);
+    });
+
     it('refuses a previous Yahav balance after an incomplete observation', async () => {
         mockClient.query.mockResolvedValueOnce({ rows: [{ vendor: 'yahav', balance: 900, balance_updated_at: null }] })
             .mockResolvedValue({ rows: [] });
