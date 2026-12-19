@@ -399,11 +399,11 @@ const ISRACARD_VOUCHER = /^[1-9][0-9]{0,8}$/;
  * A linked row stands for one purchase only, so identical purchases on the
  * same day stay separate and a later change of amount reaches the right row.
  */
-async function findStatementCopy(client, { voucher, accountNumber, date, processedDate, amount, description, number, total }) {
+async function findStatementCopy(client, { voucher, accountNumber, date, processedDate, amount, currency, description, number, total }) {
   const isInstallment = total > 1;
   const original = isInstallment ? addMonths(date, 1 - number) : date;
   const { rows } = await client.query(
-    `SELECT identifier, name, price, date, processed_date, category, category_source, installments_number, installments_total
+    `SELECT identifier, name, price, charged_currency, date, processed_date, category, category_source, installments_number, installments_total
      FROM transactions
      WHERE vendor = 'isracard' AND account_number = $1 AND ABS(price) = $2
      AND (date = $3 OR date BETWEEN $4::date AND $4::date + 3) AND identifier !~ '^[1-9][0-9]{0,8}$' AND issuer_voucher IS NULL
@@ -412,6 +412,7 @@ async function findStatementCopy(client, { voucher, accountNumber, date, process
   );
   const month = value => storedDay(value).slice(0, 7);
   const candidates = rows.filter(row => {
+    if (!isSameCurrency(row.charged_currency, currency)) return false;
     if (Math.sign(row.price) !== Math.sign(amount) || !isSameMerchant(row.name, description)) return false;
     const day = storedDay(row.date);
     if (!isInstallment) return day === date;
@@ -640,7 +641,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   // Isracard sends a nine-digit voucher parsed as an integer. The ID
   // lookup above handles replays. A merchant/amount cache hit alone
   // cannot distinguish two vouchers, so look for one file row without a voucher.
-  const fallbackOnly = hasVoucher ? " AND identifier !~ '^[1-9][0-9]{0,8}$' AND issuer_voucher IS NULL" : '';
+  const fallbackOnly = hasVoucher ? " AND account_number = $5 AND charged_currency = $6 AND identifier !~ '^[1-9][0-9]{0,8}$' AND issuer_voucher IS NULL" : '';
   if (!hasVoucher && historyCache?.businessKeys.has(currentKey)) {
     const cachedInfo = historyCache.businessKeys.get(currentKey);
     // Cached info doesn't have identifier/total, so we might still need a DB hit if we want to update
@@ -656,7 +657,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     [vendor, date, normalizedName, normalizedPrice, accountNumber || '']
   );
   const statementCopy = hasVoucher && await findStatementCopy(client, {
-    voucher: identifier, accountNumber, date, processedDate, amount, description, number: finalInstallmentsNumber || 1, total: finalInstallmentsTotal || 1
+    voucher: identifier, accountNumber, date, processedDate, amount, currency: defaultCurrency, description, number: finalInstallmentsNumber || 1, total: finalInstallmentsTotal || 1
   });
   if (statementCopy) businessKeyCheck.rows.push(statementCopy);
   if (businessKeyCheck.rows.length > 0) {
@@ -675,7 +676,8 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   if (finalInstallmentsTotal > 1) {
     const totalMatchCheck = await client.query(
       `SELECT identifier, category, category_source FROM transactions WHERE vendor = $1 AND ABS(date - $2) <= 1 AND LOWER(TRIM(name)) = $3 AND (ABS(price) = $4 OR ABS(original_amount) = $4) AND (installments_total IS NULL OR installments_total <= 1)${fallbackOnly}`,
-      [vendor, date, normalizedName, Math.abs(originalAmount || chargedAmount)]
+      [vendor, date, normalizedName, Math.abs(originalAmount || chargedAmount),
+        ...(hasVoucher ? [accountNumber, currencyCode(defaultCurrency, 'chargedCurrency')] : [])]
     );
     if (totalMatchCheck.rows.length > 0) {
       const match = totalMatchCheck.rows[0];

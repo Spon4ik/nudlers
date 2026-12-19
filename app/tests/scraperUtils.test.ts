@@ -422,7 +422,7 @@ describe('ScraperUtils', () => {
 
         it('still checks a matching imported row when a voucher arrives', async () => {
             mockClient.query.mockResolvedValueOnce({ rows: [] })
-                .mockResolvedValueOnce({ rows: [{ identifier: 'imported', name: 'TEST TRANSACTION', price: 100, date: '2023-01-01', installments_total: 1 }] });
+                .mockResolvedValueOnce({ rows: [{ identifier: 'imported', name: 'TEST TRANSACTION', price: 100, charged_currency: 'ILS', date: '2023-01-01', installments_total: 1 }] });
             const result = await insertTransaction(mockClient, {
                 ...mockTransaction, identifier: 123, installmentsTotal: 0
             }, 'isracard', '1234', 'ILS');
@@ -843,6 +843,15 @@ describe('Isracard voucher identity', () => {
         const { stored, sync } = table([{ identifier: 'xlsx-1', name, price: -100, date: '2026-10-20' }]);
         await sync({ description }); await sync({ description });
         expect(stored).toHaveLength(1);
+    });
+
+    it('does not attach a USD voucher to an equal ILS statement amount', async () => {
+        const { stored, sync } = table([{ identifier: 'xlsx-1', name: base.description, price: -100, date: '2026-10-20' }]);
+        await sync({ originalCurrency: 'USD' });
+        await sync({ originalCurrency: 'USD' });
+        expect(stored.map(r => [r.identifier, r.charged_currency, r.issuer_voucher])).toEqual([
+            ['xlsx-1', 'ILS', undefined], ['123456789', 'USD', undefined]
+        ]);
     });
 
     it('keeps identical purchases: one copy stands for one voucher', async () => {
