@@ -48,6 +48,7 @@ import { getDB } from '../pages/api/db';
 import {
     matchCategoryRule,
     applyCategoryMappings,
+    getScrapeRetries,
     prepareCredentials,
     validateCredentials,
     insertTransaction
@@ -922,5 +923,40 @@ describe('Transaction Type Handling', () => {
         creditCardVendors.forEach(vendor => {
             expect(creditCardVendors).toContain(vendor);
         });
+    });
+});
+
+describe('Yahav login contract', () => {
+    const login = { username: 'Example1', password: 'test-only', nationalID: '012345678' };
+
+    it('preserves leading zeroes and accepts only the explicit identity field', () => {
+        const result = prepareCredentials('yahav', {
+            username: login.username, password: login.password,
+            id_number: ' 012345678 ', id: 17, num: '999999999'
+        });
+        expect(result).toEqual(login);
+        expect(() => validateCredentials(result, 'yahav')).not.toThrow();
+        expect(prepareCredentials('yahav', login)).toEqual(login);
+    });
+
+    it.each([
+        { nationalID: undefined, id: '012345678', num: '012345678' },
+        { nationalID: '12345678' }, { nationalID: '01234567a' },
+        { username: '[LOCKED]' }, { password: '[LOCKED]' }, { password: '' }
+    ])('rejects incomplete or locked input before scraping', fields => {
+        const credentials = prepareCredentials('yahav', { ...login, ...fields });
+        expect(() => validateCredentials(credentials, 'yahav')).toThrow(/^Check Yahav username, password and 9-digit national ID before syncing[.]$/);
+    });
+
+    it('prevents repeated logins even when settings request retries', async () => {
+        const client = { query: vi.fn().mockResolvedValue({ rows: [{ value: 3 }] }) };
+        expect(await getScrapeRetries(client, 'yahav')).toBe(0);
+        expect(client.query).not.toHaveBeenCalled();
+        vi.stubEnv('SCRAPER_RETRIES', '0');
+        try {
+            expect(await getScrapeRetries(client)).toBe(0);
+        } finally {
+            vi.unstubAllEnvs();
+        }
     });
 });

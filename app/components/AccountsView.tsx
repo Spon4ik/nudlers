@@ -231,6 +231,12 @@ const AccountsView: React.FC = () => {
     };
 
     const handleSaveAccount = async () => {
+        if (formAccount.vendor === 'yahav' && (isVaultLocked ||
+            Object.values(formAccount).some(value => value === '[LOCKED]') ||
+            !/^[0-9]{9}$/.test(formAccount.id_number || ''))) {
+            window.alert('Unlock the vault and check the 9-digit national ID before saving Yahav.');
+            return;
+        }
         const isEditingMode = !!editingAccount;
         const url = isEditingMode ? `/api/credentials/${editingAccount.id}` : '/api/credentials';
         const method = isEditingMode ? 'PUT' : 'POST';
@@ -495,6 +501,15 @@ const AccountsView: React.FC = () => {
                                     onChange={(e) => setFormAccount({ ...formAccount, phone_number: e.target.value })}
                                     helperText={t('accounts.fields.phoneNumberHelper')}
                                 />
+                            </>
+                        ) : formAccount.vendor === 'yahav' ? (
+                            <>
+                                <TextField fullWidth label={t('accounts.fields.usernameOrId')}
+                                    value={formAccount.username}
+                                    onChange={(e) => setFormAccount({ ...formAccount, username: e.target.value })} />
+                                <TextField fullWidth type="password" autoComplete="off" label={t('accounts.fields.idNumber')}
+                                    value={formAccount.id_number}
+                                    onChange={(e) => setFormAccount({ ...formAccount, id_number: e.target.value })} />
                             </>
                         ) : (formAccount.vendor === 'visaCal' || formAccount.vendor === 'max' || BANK_VENDORS.includes(formAccount.vendor)) ? (
                             <TextField

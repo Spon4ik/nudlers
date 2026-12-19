@@ -264,7 +264,7 @@ async function handler(req, res) {
     };
 
     // Get retry settings
-    const maxRetries = await getScrapeRetries(client);
+    const maxRetries = await getScrapeRetries(client, options.companyId);
     logger.info({ maxRetries }, '[Scrape Stream] Retry settings loaded');
 
     let result;

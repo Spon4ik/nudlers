@@ -538,6 +538,9 @@ const SyncStatusModal: React.FC<SyncStatusModalProps> = ({ open, onClose, width,
   const prepareCredentials = (account: SyncAccountCredentials, vendor: string) => {
     // Match the logic from scraperUtils.js prepareCredentials
     // NOTE: account.id is the database row ID, account.id_number is the actual credential ID number
+    if (vendor === 'yahav') {
+      return { username: account.username, password: account.password, nationalID: account.id_number };
+    }
     if (vendor === 'visaCal' || vendor === 'max') {
       return {
         username: String(account.username || ''),
