@@ -428,7 +428,7 @@ describe('ScraperUtils', () => {
             }, 'isracard', '1234', 'ILS');
             expect(result.duplicated).toBe(true);
             expect(mockClient.query.mock.calls[1][0]).toContain('identifier !~');
-            expect(mockClient.query.mock.calls[2]).toEqual([expect.stringContaining('SET issuer_voucher'), ['123', 'imported']]);
+            expect(mockClient.query.mock.calls[2]).toEqual([expect.stringContaining('SET issuer_voucher'), ['123', 'imported', '2023-01-01']]);
             expect(mockClient.query).toHaveBeenCalledTimes(3);
         });
 
@@ -744,7 +744,7 @@ describe('Isracard waived fees', () => {
         expect(update[0][0]).toContain('price = $1');
         expect(update[0][1][0]).toBe(0);
         expect(result).toMatchObject({ duplicated: true, updated: true });
-        const replay = await store(fee, [{ ...row, price: 0 }]);
+        const replay = await store(fee, [{ ...row, price: 0, issuer_processed_date: '2026-09-20' }]);
         expect([replay.insert.length, replay.update.length]).toEqual([0, 0]);
     });
 
@@ -766,12 +766,16 @@ describe('Isracard voucher identity', () => {
         const stored = rows.map(r => ({ charged_currency: 'ILS', account_number: '1234', installments_number: null, installments_total: null, processed_date: '2026-11-10', ...r }));
         const query = vi.fn().mockImplementation(async (sql: string, v: any[]) => {
             if (sql.startsWith('INSERT')) {
-                stored.push({ identifier: String(v[0]), date: v[2], name: v[3], price: v[4], processed_date: v[7], charged_currency: v[10], installments_number: v[13], installments_total: v[14], account_number: v[15] });
+                stored.push({ identifier: String(v[0]), date: v[2], name: v[3], price: v[4], processed_date: v[7], charged_currency: v[10], installments_number: v[13], installments_total: v[14], account_number: v[15], issuer_processed_date: v[19] });
             } else if (sql.startsWith('UPDATE') && sql.includes('issuer_voucher')) {
-                stored.find(r => r.identifier === v[1]).issuer_voucher = v[0];
+                const row = stored.find(r => r.identifier === v[1]);
+                row.issuer_voucher = v[0];
+                row.issuer_processed_date = v[2];
             } else if (sql.startsWith('UPDATE')) {
                 const row = stored.find(r => r.identifier === String(v[v.length - 2]));
                 if (sql.includes('price = $1')) row.price = v[0];
+                const dateParam = sql.match(/issuer_processed_date = \$(\d+)/);
+                if (dateParam) row.issuer_processed_date = v[Number(dateParam[1]) - 1];
             } else if (sql.includes('WHERE identifier = $1')) {
                 return { rows: stored.filter(r => r.identifier === String(v[0])) };
             } else if (sql.includes('OR (issuer_voucher = $1')) {
@@ -850,6 +854,16 @@ describe('Isracard voucher identity', () => {
             await sync(...visits); await sync(...visits); await sync(...[...visits].reverse()); await sync(visits[2]);
             expect(stored).toHaveLength(3);
         }
+    });
+
+    it('records the explicit issuer date without replacing historical processing dates', async () => {
+        const { stored, sync } = table([{ identifier: 'xlsx-1', name: 'WL SYNTHETIC STORE', price: -100, date: '2026-10-20', processed_date: '2026-12-01', charged_currency: 'ILS' }]);
+        await sync({});
+        expect(stored[0]).toMatchObject({ processed_date: '2026-12-01', issuer_processed_date: '2026-11-10' });
+        await sync({ processedDate: '2026-11-10T22:00:00.000Z' });
+        expect(stored[0]).toMatchObject({ processed_date: '2026-12-01', issuer_processed_date: '2026-11-11' });
+        await sync({ processedDate: undefined });
+        expect(stored[0].issuer_processed_date).toBe('2026-11-11');
     });
 
     it('updates a changed amount on the statement copy it was matched with', async () => {
