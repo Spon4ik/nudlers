@@ -422,7 +422,7 @@ async function findStatementCopy(client, { voucher, accountNumber, date, process
   const name = (description || '').trim().toLowerCase();
   const match = candidates.find(row => row.name.trim().toLowerCase() === name) || candidates[0];
   if (match) {
-    await client.query("UPDATE transactions SET issuer_voucher = $1 WHERE identifier = $2 AND vendor = 'isracard'", [String(voucher), match.identifier]);
+    await client.query("UPDATE transactions SET issuer_voucher = $1, issuer_processed_date = $3 WHERE identifier = $2 AND vendor = 'isracard'", [String(voucher), match.identifier, processedDate || null]);
   }
   return match;
 }
@@ -516,6 +516,8 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
 
   let existingTx = null;
   const cachedTx = historyCache?.idMap.get(txId);
+  // Capture only an explicit issuer-supplied date; never infer a settlement date.
+  const issuerProcessedDate = hasVoucher && processedDate ? processedDate : null;
 
   if (cachedTx) {
     existingTx = {
@@ -525,6 +527,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
       price: cachedTx.price,
       charged_currency: cachedTx.charged_currency,
       date: cachedTx.date,
+      issuer_processed_date: cachedTx.issuer_processed_date,
       category: cachedTx.category,
       category_source: cachedTx.category_source,
       installments_number: cachedTx.installments_number,
@@ -532,7 +535,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     };
   } else {
     // Cache miss or too old - hit database
-    const columns = 'identifier, name, price, charged_currency, date, category, category_source, installments_number, installments_total, account_number';
+    const columns = 'identifier, name, price, charged_currency, date, category, category_source, installments_number, installments_total, account_number, issuer_processed_date';
     const existing = hasVoucher ? await client.query(
       `SELECT ${columns} FROM transactions WHERE vendor = $2 AND (identifier = $1 OR (issuer_voucher = $1 AND account_number = $3))
        ORDER BY (account_number = $3) DESC NULLS LAST, (identifier = $1) DESC LIMIT 1`,
@@ -587,6 +590,13 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
       updateFields.push(`price = $${paramIdx++}`);
       updateValues.push(amount);
       if (cachedTx) cachedTx.price = amount;
+    }
+
+    if (isSameVoucher && isSameCurrency(existingTx.charged_currency, defaultCurrency) && issuerProcessedDate && storedDay(existingTx.issuer_processed_date) !== issuerProcessedDate) {
+      needsUpdate = true;
+      updateFields.push(`issuer_processed_date = $${paramIdx++}`);
+      updateValues.push(issuerProcessedDate);
+      if (cachedTx) cachedTx.issuer_processed_date = issuerProcessedDate;
     }
 
     // A. Update Category
@@ -692,8 +702,8 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   const transactionType = isBank ? 'bank' : 'credit_card';
   try {
     await client.query(
-      `INSERT INTO transactions (identifier, vendor, date, name, price, category, type, processed_date, original_amount, original_currency, charged_currency, memo, status, installments_number, installments_total, account_number, category_source, rule_matched, transaction_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) ON CONFLICT (identifier, vendor) DO NOTHING`,
-      [txId, vendor, date, description || '', finalPrice, finalCategory, type, finalProcessedDate, originalAmount, currencyCode(originalCurrency, 'originalCurrency'), currencyCode(defaultCurrency, 'chargedCurrency'), memo, status || 'completed', finalInstallmentsNumber, finalInstallmentsTotal, accountNumber, categorySource, ruleDetails, transactionType]
+      `INSERT INTO transactions (identifier, vendor, date, name, price, category, type, processed_date, original_amount, original_currency, charged_currency, memo, status, installments_number, installments_total, account_number, category_source, rule_matched, transaction_type, issuer_processed_date) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) ON CONFLICT (identifier, vendor) DO NOTHING`,
+      [txId, vendor, date, description || '', finalPrice, finalCategory, type, finalProcessedDate, originalAmount, currencyCode(originalCurrency, 'originalCurrency'), currencyCode(defaultCurrency, 'chargedCurrency'), memo, status || 'completed', finalInstallmentsNumber, finalInstallmentsTotal, accountNumber, categorySource, ruleDetails, transactionType, issuerProcessedDate]
     );
     if (historyCache) {
       historyCache.idMap.set(txId, {
@@ -702,6 +712,7 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
         price: finalPrice,
         charged_currency: defaultCurrency,
         date: newDateStr,
+        issuer_processed_date: issuerProcessedDate,
         category: finalCategory,
         category_source: categorySource,
         installments_number: finalInstallmentsNumber,
@@ -1529,7 +1540,7 @@ export async function getScrapeRetries(client) {
 async function fetchHistoryCache(client, vendor) {
   try {
     const result = await client.query(
-      `SELECT identifier, name, price, charged_currency, date, category, category_source, account_number, installments_number, installments_total
+      `SELECT identifier, name, price, charged_currency, date, category, category_source, account_number, installments_number, installments_total, issuer_processed_date
        FROM transactions
        WHERE vendor = $1
        AND date >= CURRENT_DATE - INTERVAL '120 days'
@@ -1562,6 +1573,7 @@ async function fetchHistoryCache(client, vendor) {
           price: row.price,
           charged_currency: row.charged_currency,
           date: dateStr,
+          issuer_processed_date: storedDay(row.issuer_processed_date),
           ...installmentInfo
         });
       }
