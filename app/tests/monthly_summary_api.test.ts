@@ -57,6 +57,18 @@ describe('Monthly Summary API Endpoint', () => {
         vi.restoreAllMocks();
     });
 
+    it.each(['last4digits', 'month'])('separates bank flows and nets card refunds for %s', async (groupBy) => {
+        mockReq = { method: 'GET', query: { startDate: '2026-06-01', endDate: '2026-06-30', groupBy } };
+        mockClient.query.mockResolvedValue({ rowCount: 0, rows: [] });
+        await handler(mockReq, mockRes);
+        const [sql] = mockClient.query.mock.calls[0];
+        expect(sql).toContain("t.transaction_type = 'bank'");
+        expect(sql).toContain('THEN -t.price::numeric');
+        expect(sql).toContain('t.charged_currency');
+        expect(sql).toContain('foreign_count');
+        expect(sql).toContain('FROM spending_transactions t');
+    });
+
     describe('Bank Transactions Filtering', () => {
         it('should exclude bank transactions when excludeBankTransactions is true', async () => {
             mockReq = {

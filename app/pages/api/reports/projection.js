@@ -18,9 +18,13 @@ export default async function handler(req, res) {
             client.query(`
                 SELECT 
                     co.id,
+                    co.vendor,
                     co.account_number,
                     co.balance,
                     co.balance_updated_at,
+                    (co.balance_posted_through <= (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jerusalem')::date
+                     AND co.balance_posted_through = (SELECT MAX(t.date) FROM transactions t
+                         WHERE t.vendor = co.vendor AND t.account_number = co.account_number)) AS cutoff_matches,
                     co.custom_bank_account_nickname,
                     vc.nickname as vendor_nickname,
                     vc.id as credential_id
@@ -75,10 +79,20 @@ export default async function handler(req, res) {
             `)
         ]);
 
+        // A partial sum is not a bank balance. Reject missing and malformed
+        // observations before projection arithmetic, preserving genuine zeroes.
+        if (!accountsRes.rows.length || accountsRes.rows.some(({ balance, vendor, balance_updated_at, cutoff_matches }) =>
+            (vendor === 'yahav' && (!balance_updated_at || cutoff_matches !== true)) ||
+            !['number', 'string'].includes(typeof balance) ||
+            !/^[+-]?\d+(?:\.\d+)?$/.test(String(balance).trim()) ||
+            !Number.isFinite(Number(balance)))) {
+            return res.status(409).json({ error: 'BANK_BALANCE_UNAVAILABLE' });
+        }
+
         const accounts = accountsRes.rows.map(row => ({
             id: row.id,
             account_number: row.account_number,
-            balance: parseFloat(row.balance || 0),
+            balance: Number(row.balance),
             nickname: row.custom_bank_account_nickname || row.vendor_nickname,
             credential_id: row.credential_id
         }));

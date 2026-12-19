@@ -3,6 +3,15 @@ import { getBillingCycleSql } from "../../../utils/transaction_logic";
 import { getBillingCycleStartDay } from "../utils/scraperUtils";
 import { BANK_VENDORS } from "../../../utils/constants";
 
+// Bank cash flow and card spending are separate measures. A positive
+// card entry reverses spending unless explicitly classified as income.
+const bank = `(COALESCE(t.transaction_type = 'bank', false) OR COALESCE(t.category, '') = 'Bank')`;
+const card = `(NOT ${bank} AND COALESCE(t.category, '') <> 'Income')`;
+const localCurrency = `(NULLIF(t.charged_currency, '') IS NULL OR t.charged_currency =
+  COALESCE((SELECT value #>> '{}' FROM app_settings WHERE key = 'default_currency'), 'ILS'))`;
+const netSpend = `CASE WHEN ${card} AND ${localCurrency} THEN -t.price::numeric ELSE 0 END`;
+const foreignCount = `COUNT(*) FILTER (WHERE ${card} AND NOT ${localCurrency})`;
+
 const handler = createApiHandler({
   query: async (req, client) => {
     const {
@@ -97,10 +106,10 @@ const handler = createApiHandler({
         count: `COUNT(DISTINCT (t.identifier, t.vendor)) ${dir}, COALESCE(RIGHT(t.account_number, 4), 'Unknown') ASC`,
         transaction_count: `COUNT(DISTINCT (t.identifier, t.vendor)) ${dir}, COALESCE(RIGHT(t.account_number, 4), 'Unknown') ASC`,
         _default: `(
-          COALESCE(SUM(CASE WHEN t.category = 'Bank' AND t.price > 0 THEN t.price ELSE 0 END), 0) +
-          COALESCE(SUM(CASE WHEN t.category = 'Bank' AND t.price < 0 THEN ABS(t.price) ELSE 0 END), 0) +
+          COALESCE(SUM(CASE WHEN ${bank} AND t.price > 0 THEN t.price ELSE 0 END), 0) +
+          COALESCE(SUM(CASE WHEN ${bank} AND t.price < 0 THEN ABS(t.price) ELSE 0 END), 0) +
           COALESCE(SUM(
-            CASE WHEN COALESCE(t.category, 'Uncategorized') NOT IN ('Bank', 'Income') THEN ABS(t.price) ELSE 0 END
+            ${netSpend}
           ), 0)
         ) ${dir}, COALESCE(RIGHT(t.account_number, 4), 'Unknown') ASC`,
       },
@@ -124,7 +133,7 @@ const handler = createApiHandler({
           COUNT(DISTINCT (t.identifier, t.vendor)) as transaction_count,
           COALESCE(SUM(t.price), 0)::numeric as amount,
           COUNT(*) OVER() as total_count
-        FROM transactions t
+        FROM spending_transactions t
         ${credentialJoin}
         ${whereClause}
         GROUP BY TRIM(t.name)
@@ -140,7 +149,7 @@ const handler = createApiHandler({
           COALESCE(SUM(t.price), 0)::numeric as amount,
           COUNT(*)::integer as count,
           COUNT(*) OVER() as total_count
-        FROM transactions t
+        FROM spending_transactions t
         ${whereClause}
         GROUP BY COALESCE(NULLIF(t.category, ''), 'Uncategorized')
         ORDER BY ${orderClause}
@@ -151,18 +160,19 @@ const handler = createApiHandler({
         SELECT 
           COALESCE(RIGHT(t.account_number, 4), 'Unknown') as last4digits,
           COUNT(DISTINCT (t.identifier, t.vendor)) as transaction_count,
-          COALESCE(SUM(CASE WHEN t.category = 'Bank' AND t.price > 0 THEN t.price ELSE 0 END), 0)::numeric as bank_income,
-          COALESCE(SUM(CASE WHEN t.category = 'Bank' AND t.price < 0 THEN ABS(t.price) ELSE 0 END), 0)::numeric as bank_expenses,
+          COALESCE(SUM(CASE WHEN ${bank} AND t.price > 0 THEN t.price ELSE 0 END), 0)::numeric as bank_income,
+          COALESCE(SUM(CASE WHEN ${bank} AND t.price < 0 THEN ABS(t.price) ELSE 0 END), 0)::numeric as bank_expenses,
           COALESCE(SUM(
-            CASE WHEN COALESCE(t.category, 'Uncategorized') NOT IN ('Bank', 'Income') THEN ABS(t.price) ELSE 0 END
+            ${netSpend}
           ), 0)::numeric as card_expenses,
+          ${foreignCount} as foreign_count,
           COALESCE(SUM(CASE WHEN t.price > 0 THEN t.price ELSE 0 END), 0)::numeric as total_income,
           COALESCE(SUM(CASE WHEN t.price < 0 THEN ABS(t.price) ELSE 0 END), 0)::numeric as total_outflow,
           (
-            COALESCE(SUM(CASE WHEN t.category = 'Bank' AND t.price > 0 THEN t.price ELSE 0 END), 0) -
-            COALESCE(SUM(CASE WHEN t.category = 'Bank' AND t.price < 0 THEN ABS(t.price) ELSE 0 END), 0) -
+            COALESCE(SUM(CASE WHEN ${bank} AND t.price > 0 THEN t.price ELSE 0 END), 0) -
+            COALESCE(SUM(CASE WHEN ${bank} AND t.price < 0 THEN ABS(t.price) ELSE 0 END), 0) -
             COALESCE(SUM(
-              CASE WHEN COALESCE(t.category, 'Uncategorized') NOT IN ('Bank', 'Income') THEN ABS(t.price) ELSE 0 END
+              ${netSpend}
             ), 0)
           )::numeric as net_balance,
           COALESCE(ba.id, vc.id) as bank_account_id,
@@ -175,7 +185,7 @@ const handler = createApiHandler({
           co.balance,
           co.balance_updated_at,
           COUNT(*) OVER() as total_count
-        FROM transactions t
+        FROM spending_transactions t
         ${credentialJoin}
         LEFT JOIN vendor_credentials ba ON co.linked_bank_account_id = ba.id
         ${whereClause}
@@ -190,12 +200,13 @@ const handler = createApiHandler({
             TO_CHAR(t.date, 'YYYY-MM') as month,
             t.vendor,
             vc.nickname as vendor_nickname,
-            COALESCE(SUM(CASE WHEN t.category = 'Bank' AND t.price > 0 THEN t.price ELSE 0 END), 0) as bank_income,
-            COALESCE(SUM(CASE WHEN t.category = 'Bank' AND t.price < 0 THEN ABS(t.price) ELSE 0 END), 0) as bank_expenses,
+            COALESCE(SUM(CASE WHEN ${bank} AND t.price > 0 THEN t.price ELSE 0 END), 0) as bank_income,
+            COALESCE(SUM(CASE WHEN ${bank} AND t.price < 0 THEN ABS(t.price) ELSE 0 END), 0) as bank_expenses,
             COALESCE(SUM(
-              CASE WHEN COALESCE(t.category, 'Uncategorized') NOT IN ('Bank', 'Income') THEN ABS(t.price) ELSE 0 END
-            ), 0) as card_expenses
-          FROM transactions t
+              ${netSpend}
+            ), 0) as card_expenses,
+            ${foreignCount} as foreign_count
+          FROM spending_transactions t
           ${credentialJoin}
           ${whereClause}
           GROUP BY TO_CHAR(t.date, 'YYYY-MM'), t.vendor, vc.nickname
@@ -207,6 +218,7 @@ const handler = createApiHandler({
           bank_income::numeric as bank_income,
           bank_expenses::numeric as bank_expenses,
           card_expenses::numeric as card_expenses,
+          foreign_count,
           (bank_income - bank_expenses - card_expenses)::numeric as net_balance,
           COUNT(*) OVER() as total_count
         FROM monthly_data

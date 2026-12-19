@@ -60,7 +60,7 @@ export default async function handler(req, res) {
         SELECT
           COALESCE(NULLIF(category, ''), 'Uncategorized') as category,
           ABS(ROUND(SUM(price))) as actual_spent
-        FROM transactions
+        FROM spending_transactions
         WHERE (${effectiveMonthSql}) = $1
           AND COALESCE(category, '') != 'Bank'
           AND vendor NOT IN (${bankPlaceholders})
@@ -76,7 +76,7 @@ export default async function handler(req, res) {
         SELECT
           COALESCE(NULLIF(category, ''), 'Uncategorized') as category,
           ABS(ROUND(SUM(price))) as actual_spent
-        FROM transactions
+        FROM spending_transactions
         WHERE date >= $1 AND date <= $2
           AND COALESCE(category, '') != 'Bank'
           AND vendor NOT IN (${dateBankPlaceholders})

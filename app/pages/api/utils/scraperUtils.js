@@ -313,14 +313,130 @@ export function validateCredentials(credentials, vendor) {
   }
 }
 
+// Isracard serializes Israeli midnight as a UTC instant. PostgreSQL DATE
+// and the duplicate checks need the issuer's calendar day instead.
+const israelDay = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit'
+});
+
+// Issuers sometimes send a currency name or symbol instead of an ISO code,
+// and the currency columns hold three characters. One unknown label must not
+// be guessed or truncated: report it without any transaction detail.
+const CURRENCY_LABELS = new Map([
+  ['₪', 'ILS'], ['ש"ח', 'ILS'], ['שח', 'ILS'], ['NIS', 'ILS'],
+  ['$', 'USD'], ['דולר', 'USD'], ['דולר ארה"ב', 'USD'],
+  ['€', 'EUR'], ['אירו', 'EUR'], ['יורו', 'EUR']
+]);
+
+function currencyCode(label, field) {
+  if (label === undefined || label === null || label === '') return label;
+  const text = String(label).replace(/[\u200e\u200f\u202a-\u202e]/g, '').replace(/״/g, '"').trim();
+  const code = CURRENCY_LABELS.get(text) || text;
+  if (code.length > 3) {
+    throw new Error(`Unsupported issuer currency label in ${field}: "${text.slice(0, 20)}"`);
+  }
+  if (code !== label) logger.info({ field, label: text.slice(0, 20), code }, '[Scraper] Issuer currency label normalized');
+  return code;
+}
+
+function israeliCalendarDate(value) {
+  if (!value || /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  return israelDay.format(new Date(value));
+}
+
+// Isracard purchases carry Israeli midnight. A start later that day, or
+// midnight UTC, would silently drop every purchase of the first day.
+function startOfIsraeliDay(value) {
+  const day = israelDay.format(value);
+  const summer = new Date(`${day}T00:00:00+03:00`);
+  return israelDay.format(summer) === day ? summer : new Date(`${day}T00:00:00+02:00`);
+}
+
+// On a closed statement a zero charge for a plain shekel debit means the issuer
+// waived it. For foreign purchases, instalments and refunds, or on an open
+// statement, zero can mean "not billed yet", so the listed amount stays.
+function isWaivedCharge(txn, vendor) {
+  return vendor === 'isracard' && txn.status === 'completed' && Boolean(txn.processedDate) &&
+    txn.chargedAmount !== null && txn.chargedAmount !== undefined && Number(txn.chargedAmount) === 0 &&
+    txn.originalAmount < 0 && isSameCurrency(txn.originalCurrency, 'ILS') && !(txn.installments || txn.installmentsTotal) &&
+    israeliCalendarDate(txn.processedDate) <= israelDay.format(new Date());
+}
+
+function settledAmount(txn, vendor) {
+  return isWaivedCharge(txn, vendor) ? 0 : (txn.chargedAmount || txn.originalAmount || 0);
+}
+
+// The library dates instalment n as the purchase date plus n-1 months.
+function addMonths(day, months) {
+  const [year, month, date] = day.split('-').map(Number);
+  const last = new Date(Date.UTC(year, month + months, 0)).getUTCDate();
+  return new Date(Date.UTC(year, month - 1 + months, Math.min(date, last))).toISOString().slice(0, 10);
+}
+
+function storedDay(value) {
+  return value instanceof Date ? formatLocalDate(value) : String(value || '').slice(0, 10);
+}
+
+// The issuer site and its statement files write one merchant differently:
+// punctuation, word order, and a cut after 20 characters.
+function isSameMerchant(a, b) {
+  const words = value => (value || '').normalize('NFKC').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const x = words(a);
+  const y = words(b);
+  if ([...x].sort().join(' ') === [...y].sort().join(' ')) return true;
+  const [short, long] = [x.join(''), y.join('')].sort((m, n) => m.length - n.length);
+  return short.length >= 8 && long.startsWith(short);
+}
+
+function isSameCurrency(a, b) {
+  return (CURRENCY_LABELS.get(a) || a) === (CURRENCY_LABELS.get(b) || b);
+}
+
+const ISRACARD_VOUCHER = /^[1-9][0-9]{0,8}$/;
+
+/**
+ * Find the row of a statement file that shows this voucher and link the two.
+ * A linked row stands for one purchase only, so identical purchases on the
+ * same day stay separate and a later change of amount reaches the right row.
+ */
+async function findStatementCopy(client, { voucher, accountNumber, date, processedDate, amount, currency, description, number, total }) {
+  const isInstallment = total > 1;
+  const original = isInstallment ? addMonths(date, 1 - number) : date;
+  const { rows } = await client.query(
+    `SELECT identifier, name, price, charged_currency, date, processed_date, category, category_source, installments_number, installments_total
+     FROM transactions
+     WHERE vendor = 'isracard' AND account_number = $1 AND ABS(price) = $2
+     AND (date = $3 OR date BETWEEN $4::date AND $4::date + 3) AND identifier !~ '^[1-9][0-9]{0,8}$' AND issuer_voucher IS NULL
+     ORDER BY identifier`,
+    [accountNumber, Math.abs(amount), date, original]
+  );
+  const month = value => storedDay(value).slice(0, 7);
+  const candidates = rows.filter(row => {
+    if (!isSameCurrency(row.charged_currency, currency)) return false;
+    if (Math.sign(row.price) !== Math.sign(amount) || !isSameMerchant(row.name, description)) return false;
+    const day = storedDay(row.date);
+    if (!isInstallment) return day === date;
+    // Every instalment repeats the purchase date and amount; the bill tells them apart.
+    return (day === date || addMonths(day, number - 1) === date) &&
+      (!row.installments_number || row.installments_number === number) && month(row.processed_date) === month(processedDate);
+  });
+  const name = (description || '').trim().toLowerCase();
+  const match = candidates.find(row => row.name.trim().toLowerCase() === name) || candidates[0];
+  if (match) {
+    await client.query("UPDATE transactions SET issuer_voucher = $1, issuer_processed_date = $3 WHERE identifier = $2 AND vendor = 'isracard'", [String(voucher), match.identifier, processedDate || null]);
+  }
+  return match;
+}
+
 /**
  * Insert a transaction into the database
  * @param {boolean} isBank - Whether this is a bank transaction (true) or credit card (false)
+ * @param {Awaited<ReturnType<typeof fetchHistoryCache>> | null} [historyCache] - Vendor transaction cache
  */
 export async function insertTransaction(client, transaction, vendor, accountNumber, defaultCurrency, categorizationRules = [], updateCategoryOnRescrape = false, categoryMappings = {}, isBank = false, billingCycleStartDay = 10, historyCache = null) {
   const {
-    date,
-    processedDate,
+    date: purchase,
+    processedDate: processing,
     originalAmount,
     originalCurrency,
     chargedAmount,
@@ -332,6 +448,12 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     category: scraperCategory,
     installments
   } = transaction;
+
+  const isIsracard = vendor === 'isracard';
+  const useIsraelDay = isIsracard || vendor === 'yahav';
+  const date = useIsraelDay ? israeliCalendarDate(purchase) : purchase;
+  const processedDate = useIsraelDay ? israeliCalendarDate(processing) : processing;
+  const amount = settledAmount(transaction, vendor);
 
   // Use either top-level or nested installments data
   const finalInstallmentsNumber = transaction.installmentsNumber || installments?.number || null;
@@ -390,17 +512,23 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
 
   // 2. Identifier & Collision Check
   const txId = identifier || generateTransactionIdentifier(transaction, vendor, accountNumber);
-  const newDateStr = formatLocalDate(new Date(date));
+  const hasVoucher = isIsracard && Boolean(accountNumber) && ISRACARD_VOUCHER.test(identifier);
+  const newDateStr = useIsraelDay ? date : formatLocalDate(new Date(date));
 
   let existingTx = null;
   const cachedTx = historyCache?.idMap.get(txId);
+  // Capture only an explicit issuer-supplied date; never infer a settlement date.
+  const issuerProcessedDate = hasVoucher && processedDate ? processedDate : null;
 
   if (cachedTx) {
     existingTx = {
       identifier: txId,
       name: cachedTx.name,
+      account_number: cachedTx.account_number,
       price: cachedTx.price,
+      charged_currency: cachedTx.charged_currency,
       date: cachedTx.date,
+      issuer_processed_date: cachedTx.issuer_processed_date,
       category: cachedTx.category,
       category_source: cachedTx.category_source,
       installments_number: cachedTx.installments_number,
@@ -408,10 +536,12 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     };
   } else {
     // Cache miss or too old - hit database
-    const existing = await client.query(
-      'SELECT identifier, name, price, date, category, category_source, installments_number, installments_total FROM transactions WHERE identifier = $1 AND vendor = $2',
-      [txId, vendor]
-    );
+    const columns = 'identifier, name, price, charged_currency, date, category, category_source, installments_number, installments_total, account_number, issuer_processed_date';
+    const existing = hasVoucher ? await client.query(
+      `SELECT ${columns} FROM transactions WHERE vendor = $2 AND (identifier = $1 OR (issuer_voucher = $1 AND account_number = $3))
+       ORDER BY (account_number = $3) DESC NULLS LAST, (identifier = $1) DESC LIMIT 1`,
+      [String(txId), vendor, accountNumber]
+    ) : await client.query(`SELECT ${columns} FROM transactions WHERE identifier = $1 AND vendor = $2`, [txId, vendor]);
     if (existing.rows.length > 0) existingTx = existing.rows[0];
   }
 
@@ -419,12 +549,25 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     const normalizedDbName = (existingTx.name || '').trim().toLowerCase();
     const normalizedNewName = (description || '').trim().toLowerCase();
     const dbPrice = Math.abs(existingTx.price || 0);
-    const newPrice = Math.abs(chargedAmount || originalAmount || 0);
+    const newPrice = Math.abs(amount);
     const dbDateStr = existingTx.date instanceof Date ? formatLocalDate(existingTx.date) : existingTx.date;
 
-    const isCollision = (normalizedDbName !== normalizedNewName && !normalizedDbName.includes(normalizedNewName) && !normalizedNewName.includes(normalizedDbName)) ||
+    // The issuer gives every billed row its own voucher, instalments included.
+    // On one card and purchase day it is the same row, even if the site now
+    // shows another spelling, a shifted instalment date or a corrected amount.
+    const isSameVoucher = hasVoucher && existingTx.account_number === accountNumber &&
+      (dbDateStr === newDateStr || dbDateStr === new Date(purchase).toISOString().slice(0, 10) ||
+        (finalInstallmentsNumber > 1 && addMonths(dbDateStr, finalInstallmentsNumber - 1) === newDateStr));
+
+    // Replaying an existing issuer ID may encounter the old UTC date.
+    // Keep the original row without widening the business-key search.
+    const legacyDate = isIsracard && identifier && accountNumber && existingTx.account_number === accountNumber &&
+      normalizedDbName === normalizedNewName && Number(existingTx.price) === Number(amount) &&
+      dbDateStr === new Date(purchase).toISOString().slice(0, 10);
+
+    const isCollision = !isSameVoucher && ((normalizedDbName !== normalizedNewName && !normalizedDbName.includes(normalizedNewName) && !normalizedNewName.includes(normalizedDbName)) ||
       (Math.abs(dbPrice - newPrice) > 0.01) ||
-      (dbDateStr !== newDateStr);
+      (dbDateStr !== newDateStr && !legacyDate));
 
     if (isCollision) {
       logger.warn({ txId, vendor, dbName: existingTx.name, newName: description }, '[Scraper] Identifier collision! Fallback ID.');
@@ -437,6 +580,25 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     let updateFields = [];
     let updateValues = [];
     let paramIdx = 1;
+
+    // An unknown or not yet billed charge never replaces a stored amount, and
+    // amounts in different currencies are not comparable.
+    const oldAmount = Number(existingTx.price);
+    const isAmountChanged = isSameVoucher && (Boolean(Number(chargedAmount)) || isWaivedCharge(transaction, vendor)) &&
+      Math.abs(oldAmount - amount) > 0.001 && oldAmount * amount >= 0 && isSameCurrency(existingTx.charged_currency, defaultCurrency);
+    if (isAmountChanged) {
+      needsUpdate = true;
+      updateFields.push(`price = $${paramIdx++}`);
+      updateValues.push(amount);
+      if (cachedTx) cachedTx.price = amount;
+    }
+
+    if (isSameVoucher && isSameCurrency(existingTx.charged_currency, defaultCurrency) && issuerProcessedDate && storedDay(existingTx.issuer_processed_date) !== issuerProcessedDate) {
+      needsUpdate = true;
+      updateFields.push(`issuer_processed_date = $${paramIdx++}`);
+      updateValues.push(issuerProcessedDate);
+      if (cachedTx) cachedTx.issuer_processed_date = issuerProcessedDate;
+    }
 
     // A. Update Category
     if (updateCategoryOnRescrape && finalCategory && finalCategory !== 'N/A' && finalCategory !== '') {
@@ -459,25 +621,28 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     }
 
     if (needsUpdate) {
-      updateValues.push(txId, vendor);
+      updateValues.push(existingTx.identifier, vendor);
       await client.query(
         `UPDATE transactions SET ${updateFields.join(', ')} WHERE identifier = $${paramIdx++} AND vendor = $${paramIdx++}`,
         updateValues
       );
-      return { success: true, duplicated: true, updated: true, newCategory: finalCategory, categorySource, oldCategory: existingTx.category };
+      return { success: true, duplicated: true, updated: true, newCategory: finalCategory, categorySource, oldCategory: existingTx.category, ...(isAmountChanged && { oldAmount }) };
     }
 
     return { success: true, duplicated: true, updated: false, category: existingTx.category, categorySource: existingTx.category_source };
   }
 
   const normalizedName = (description || '').trim().toLowerCase();
-  const normalizedPrice = Math.abs(chargedAmount || originalAmount || 0);
-  const finalPrice = chargedAmount || originalAmount || 0;
+  const normalizedPrice = Math.abs(amount);
+  const finalPrice = amount;
   const currentKey = `${newDateStr}|${normalizedName}|${normalizedPrice.toFixed(2)}|${accountNumber || ''}`;
 
   // 3. Business Key Check
-  let businessMatch = null;
-  if (historyCache?.businessKeys.has(currentKey)) {
+  // Isracard sends a nine-digit voucher parsed as an integer. The ID
+  // lookup above handles replays. A merchant/amount cache hit alone
+  // cannot distinguish two vouchers, so look for one file row without a voucher.
+  const fallbackOnly = hasVoucher ? " AND account_number = $5 AND charged_currency = $6 AND identifier !~ '^[1-9][0-9]{0,8}$' AND issuer_voucher IS NULL" : '';
+  if (!hasVoucher && historyCache?.businessKeys.has(currentKey)) {
     const cachedInfo = historyCache.businessKeys.get(currentKey);
     // Cached info doesn't have identifier/total, so we might still need a DB hit if we want to update
     if (finalInstallmentsTotal && (!cachedInfo.installments_total || cachedInfo.installments_total <= 1)) {
@@ -487,10 +652,14 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
     }
   }
 
-  const businessKeyCheck = await client.query(
+  const businessKeyCheck = hasVoucher ? { rows: [] } : await client.query(
     `SELECT identifier, category, category_source, installments_total FROM transactions WHERE vendor = $1 AND date = $2 AND LOWER(TRIM(name)) = $3 AND ABS(price) = $4 AND COALESCE(account_number, '') = $5`,
     [vendor, date, normalizedName, normalizedPrice, accountNumber || '']
   );
+  const statementCopy = hasVoucher && await findStatementCopy(client, {
+    voucher: identifier, accountNumber, date, processedDate, amount, currency: defaultCurrency, description, number: finalInstallmentsNumber || 1, total: finalInstallmentsTotal || 1
+  });
+  if (statementCopy) businessKeyCheck.rows.push(statementCopy);
   if (businessKeyCheck.rows.length > 0) {
     const match = businessKeyCheck.rows[0];
     if (finalInstallmentsTotal && (!match.installments_total || match.installments_total <= 1)) {
@@ -506,8 +675,9 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   // 4. Installment Logic (Still DB-based as it is rarer and location-sensitive)
   if (finalInstallmentsTotal > 1) {
     const totalMatchCheck = await client.query(
-      `SELECT identifier, category, category_source FROM transactions WHERE vendor = $1 AND ABS(date - $2) <= 1 AND LOWER(TRIM(name)) = $3 AND (ABS(price) = $4 OR ABS(original_amount) = $4) AND (installments_total IS NULL OR installments_total <= 1)`,
-      [vendor, date, normalizedName, Math.abs(originalAmount || chargedAmount)]
+      `SELECT identifier, category, category_source FROM transactions WHERE vendor = $1 AND ABS(date - $2) <= 1 AND LOWER(TRIM(name)) = $3 AND (ABS(price) = $4 OR ABS(original_amount) = $4) AND (installments_total IS NULL OR installments_total <= 1)${fallbackOnly}`,
+      [vendor, date, normalizedName, Math.abs(originalAmount || chargedAmount),
+        ...(hasVoucher ? [accountNumber, currencyCode(defaultCurrency, 'chargedCurrency')] : [])]
     );
     if (totalMatchCheck.rows.length > 0) {
       const match = totalMatchCheck.rows[0];
@@ -524,8 +694,8 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   let finalProcessedDate = processedDate || date;
   if (!isBank && (!processedDate || new Date(processedDate).getTime() === new Date(date).getTime())) {
     const billingStartDay = billingCycleStartDay || 10;
-    if (new Date(date).getDate() >= billingStartDay) {
-      const d = new Date(date);
+    const d = isIsracard ? new Date(date + 'T00:00:00') : new Date(date);
+    if (d.getDate() >= billingStartDay) {
       finalProcessedDate = formatLocalDate(new Date(d.getFullYear(), d.getMonth() + 1, billingStartDay - 1));
     }
   }
@@ -534,14 +704,17 @@ export async function insertTransaction(client, transaction, vendor, accountNumb
   const transactionType = isBank ? 'bank' : 'credit_card';
   try {
     await client.query(
-      `INSERT INTO transactions (identifier, vendor, date, name, price, category, type, processed_date, original_amount, original_currency, charged_currency, memo, status, installments_number, installments_total, account_number, category_source, rule_matched, transaction_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) ON CONFLICT (identifier, vendor) DO NOTHING`,
-      [txId, vendor, date, description || '', finalPrice, finalCategory, type, finalProcessedDate, originalAmount, originalCurrency, defaultCurrency, memo, status || 'completed', finalInstallmentsNumber, finalInstallmentsTotal, accountNumber, categorySource, ruleDetails, transactionType]
+      `INSERT INTO transactions (identifier, vendor, date, name, price, category, type, processed_date, original_amount, original_currency, charged_currency, memo, status, installments_number, installments_total, account_number, category_source, rule_matched, transaction_type, issuer_processed_date) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) ON CONFLICT (identifier, vendor) DO NOTHING`,
+      [txId, vendor, date, description || '', finalPrice, finalCategory, type, finalProcessedDate, originalAmount, currencyCode(originalCurrency, 'originalCurrency'), currencyCode(defaultCurrency, 'chargedCurrency'), memo, status || 'completed', finalInstallmentsNumber, finalInstallmentsTotal, accountNumber, categorySource, ruleDetails, transactionType, issuerProcessedDate]
     );
     if (historyCache) {
       historyCache.idMap.set(txId, {
+        account_number: accountNumber,
         name: description,
         price: finalPrice,
+        charged_currency: defaultCurrency,
         date: newDateStr,
+        issuer_processed_date: issuerProcessedDate,
         category: finalCategory,
         category_source: categorySource,
         installments_number: finalInstallmentsNumber,
@@ -582,8 +755,23 @@ export async function checkCardOwnership(client, accountNumber, vendor, currentC
  * @param {string} vendor
  * @param {number} credentialId
  * @param {number | null} [balance]
+ * @param {Array<{date: string}>} [txns]
  */
-export async function claimCardOwnership(client, accountNumber, vendor, credentialId, balance = null) {
+export async function claimCardOwnership(client, accountNumber, vendor, credentialId, balance = null, txns = []) {
+  if (vendor === 'yahav' && balance !== null) {
+    const dates = Array.isArray(txns) ? txns.map(t => israeliCalendarDate(t.date)) : [];
+    if (dates.length && dates.every(Boolean) && Number.isFinite(balance)) {
+      await client.query(
+        `INSERT INTO card_ownership (vendor, account_number, credential_id, balance, balance_updated_at, balance_posted_through)
+         VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, $5)
+         ON CONFLICT (vendor, account_number) DO UPDATE SET credential_id = $3, balance = $4,
+           balance_updated_at = CURRENT_TIMESTAMP, balance_posted_through = $5`,
+        [vendor, accountNumber, credentialId, balance, dates.sort().at(-1)]
+      );
+      return;
+    }
+    balance = null;
+  }
   // Insert or update card ownership
   if (balance !== null) {
     await client.query(
@@ -598,7 +786,9 @@ export async function claimCardOwnership(client, accountNumber, vendor, credenti
       `INSERT INTO card_ownership (vendor, account_number, credential_id)
        VALUES ($1, $2, $3)
        ON CONFLICT (vendor, account_number) 
-       DO UPDATE SET credential_id = $3`,
+       DO UPDATE SET credential_id = $3,
+         balance_updated_at = CASE WHEN EXCLUDED.vendor = 'yahav' THEN NULL
+                                   ELSE card_ownership.balance_updated_at END`,
       [vendor, accountNumber, credentialId]
     );
   }
@@ -795,12 +985,13 @@ export async function runScraper(client, scraperOptions, credentials, onProgress
   logger.info({ companyId: scraperOptions.companyId }, '[Scraper] Starting Direct Scrape');
 
   // Fix non-serializable options
-  const startDate = new Date(scraperOptions.startDate);
+  const requestedStart = new Date(scraperOptions.startDate);
   const logRequests = scraperOptions.logRequests ?? false;
   const isRateLimited = scraperOptions.isRateLimited ?? false;
 
   // Check if we should use smart scraping for Isracard/Amex
   const isSmartVendor = ['isracard', 'amex'].includes(scraperOptions.companyId);
+  const startDate = isSmartVendor && !isNaN(requestedStart.getTime()) ? startOfIsraeliDay(requestedStart) : requestedStart;
 
   // For these vendors, we ALWAYS want to use the 3-phase smart scraping to avoid blocking
   // and ensure categories are fetched efficiently. We ignore the generic setting for them.
@@ -1366,7 +1557,7 @@ export async function getScrapeRetries(client) {
 async function fetchHistoryCache(client, vendor) {
   try {
     const result = await client.query(
-      `SELECT identifier, name, price, date, category, category_source, account_number, installments_number, installments_total
+      `SELECT identifier, name, price, charged_currency, date, category, category_source, account_number, installments_number, installments_total, issuer_processed_date
        FROM transactions
        WHERE vendor = $1
        AND date >= CURRENT_DATE - INTERVAL '120 days'
@@ -1394,9 +1585,12 @@ async function fetchHistoryCache(client, vendor) {
 
       if (row.identifier) {
         idMap.set(row.identifier, {
+          account_number: accNum,
           name,
-          price: priceVal,
+          price: row.price,
+          charged_currency: row.charged_currency,
           date: dateStr,
+          issuer_processed_date: storedDay(row.issuer_processed_date),
           ...installmentInfo
         });
       }
@@ -1466,7 +1660,7 @@ export async function processScrapedAccounts({
         continue;
       }
 
-      await claimCardOwnership(client, account.accountNumber, companyId, credentialId, account.balance);
+      await claimCardOwnership(client, account.accountNumber, companyId, credentialId, account.balance, account.txns);
 
       if (!account.txns || !Array.isArray(account.txns)) {
         logger.warn({
@@ -1477,7 +1671,10 @@ export async function processScrapedAccounts({
       }
 
       for (const txn of account.txns) {
-        if (onTransactionProcessed && onTransactionProcessed(null, null, txn) === false) break;
+        if (onTransactionProcessed && onTransactionProcessed(null, null, txn) === false) {
+          if (companyId === 'yahav') throw new Error('Incomplete Yahav import');
+          break;
+        }
         stats.transactions++;
         if (isBank) stats.bankTransactions++;
 
@@ -1500,7 +1697,7 @@ export async function processScrapedAccounts({
 
         const reportItem = {
           description: txn.description,
-          amount: txn.chargedAmount || txn.originalAmount,
+          amount: settledAmount(txn, companyId),
           currency: txn.chargedCurrency || txn.originalCurrency || 'ILS',
           date: txn.date,
           category: insertResult.newCategory || insertResult.category || (insertResult.duplicated ? (txn.category || 'Uncategorized') : 'Uncategorized'),
@@ -1511,6 +1708,7 @@ export async function processScrapedAccounts({
           isDuplicate: !!insertResult.duplicated && !insertResult.updated,
           isBank: isBank,
           oldCategory: insertResult.oldCategory,
+          oldAmount: insertResult.oldAmount,
           installmentsNumber: txn.installmentsNumber || txn.installments?.number,
           installmentsTotal: txn.installmentsTotal || txn.installments?.total,
           totalAmount: txn.originalAmount
@@ -1533,6 +1731,32 @@ export async function processScrapedAccounts({
         if (onTransactionProcessed) {
           onTransactionProcessed(reportItem, insertResult);
         }
+      }
+
+      // A matching last date alone cannot detect a missing posting on the same day.
+      if (companyId === 'yahav' && Number.isFinite(account.balance) && account.txns.length) {
+        const captured = account.txns.map(t => ({
+          day: israeliCalendarDate(t.date), amount: t.chargedAmount, description: t.description
+        }));
+        if (captured.some(r => !r.day || !Number.isFinite(r.amount) || !r.description)) {
+          throw new Error('Incomplete Yahav posting evidence');
+        }
+        const result = await client.query(`WITH captured AS (
+            SELECT day, amount, regexp_replace(description, U&'[[:space:]\\200e\\200f\\202a-\\202e]', '', 'g')
+            FROM jsonb_to_recordset($2::jsonb) AS r(day date, amount numeric, description text)
+          ), posted AS (
+            SELECT date, CASE WHEN charged_currency = 'ILS' AND status = 'completed' THEN price::numeric END,
+                   regexp_replace(name::text, U&'[[:space:]\\200e\\200f\\202a-\\202e]', '', 'g')
+            FROM transactions
+            WHERE vendor = 'yahav' AND account_number = $1
+              AND date >= (SELECT min(day) FROM captured)
+          )
+          SELECT NOT EXISTS (
+            (TABLE captured EXCEPT ALL TABLE posted)
+            UNION ALL
+            (TABLE posted EXCEPT ALL TABLE captured)
+          ) AS matches`, [account.accountNumber, JSON.stringify(captured)]);
+        if (result.rows[0]?.matches !== true) throw new Error('Incomplete Yahav ledger reconciliation');
       }
     }
 

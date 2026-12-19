@@ -930,6 +930,8 @@ paths:
         - Future credit card settlements (based on processed_date)
         - Manual recurring payments (user-defined)
       responses:
+        '409':
+          description: BANK_BALANCE_UNAVAILABLE when no visible bank accounts or a balance is unknown
         '200':
           description: Projection data for the next 30 days
           content:

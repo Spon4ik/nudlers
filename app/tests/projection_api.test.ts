@@ -64,6 +64,43 @@ describe('Projection API', () => {
         expect(mockRes.end).toHaveBeenCalledWith(expect.stringContaining('Method POST Not Allowed'));
     });
 
+    it.each([null, undefined, '', ' ', '12abc', 'NaN', Infinity])('rejects partial totals for %s', async balance => {
+        mockClient.query.mockResolvedValueOnce({ rows: [{ balance: 12 }, { balance }] })
+            .mockResolvedValue({ rows: [] });
+        await handler(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(409);
+        expect(mockRes.json).toHaveBeenCalledWith({ error: 'BANK_BALANCE_UNAVAILABLE' });
+        expect(mockClient.release).toHaveBeenCalled();
+    });
+
+    it.each([false, null, undefined, true])('checks the recorded Yahav cutoff %s', async cutoff_matches => {
+        mockClient.query.mockResolvedValueOnce({ rows: [{ vendor: 'yahav', account_number: '123', balance: 0, balance_updated_at: new Date(), cutoff_matches }] })
+            .mockResolvedValue({ rows: [] });
+        await handler(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(cutoff_matches ? 200 : 409);
+    });
+
+    it('refuses a previous Yahav balance after an incomplete observation', async () => {
+        mockClient.query.mockResolvedValueOnce({ rows: [{ vendor: 'yahav', balance: 900, balance_updated_at: null }] })
+            .mockResolvedValue({ rows: [] });
+        await handler(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(409);
+    });
+
+    it('does not report zero when no accounts are available', async () => {
+        mockClient.query.mockResolvedValue({ rows: [] });
+        await handler(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(409);
+    });
+
+    it.each([0, '0.00', '-100.23'])('keeps observed balance %s', async balance => {
+        mockClient.query.mockResolvedValueOnce({ rows: [{ account_number: '123', balance }] })
+            .mockResolvedValue({ rows: [] });
+        await handler(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(200);
+        expect(mockRes.json.mock.calls[0][0].summary.startingBalance).toBe(Number(balance));
+    });
+
     it('should fetch data and generate projection', async () => {
         // Mock DB responses
         mockClient.query

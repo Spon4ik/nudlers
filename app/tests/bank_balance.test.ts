@@ -30,6 +30,18 @@ describe('Account Balance Storage', () => {
     });
 
     describe('claimCardOwnership', () => {
+        it('stores the latest Israeli posting day regardless of row order', async () => {
+            await claimCardOwnership(mockClient, '1234', 'yahav', 1, 0,
+                [{ date: '2026-11-30T22:00:00Z' }, { date: '2026-11-29' }]);
+            expect(mockClient.query).toHaveBeenCalledWith(expect.stringContaining('balance_posted_through'),
+                ['yahav', '1234', 1, 0, '2026-12-01']);
+        });
+
+        it('withholds a Yahav balance with no dated rows', async () => {
+            await claimCardOwnership(mockClient, '1234', 'yahav', 1, 110, []);
+            expect(mockClient.query).toHaveBeenCalledWith(expect.stringContaining('THEN NULL'), ['yahav', '1234', 1]);
+        });
+
         it('should store balance when provided', async () => {
             await claimCardOwnership(mockClient, '1234', 'hapoalim', 1, 5000.5);
 
@@ -58,6 +70,40 @@ describe('Account Balance Storage', () => {
     });
 
     describe('processScrapedAccounts', () => {
+        it('rolls back a cancelled Yahav import before a partial day can commit', async () => {
+            mockClient.cancel = vi.fn(() => false);
+            await expect(processScrapedAccounts({
+                client: mockClient, companyId: 'yahav', credentialId: 1, isBank: true,
+                categorizationRules: [], categoryMappings: {}, billingCycleStartDay: 1,
+                updateCategoryOnRescrape: false, onTransactionProcessed: mockClient.cancel,
+                accounts: [{ accountNumber: '1234', balance: 7, txns: [
+                    { date: '2026-12-01', description: 'A', chargedAmount: 5 },
+                    { date: '2026-12-01', description: 'B', chargedAmount: 2 }
+                ] }]
+            })).rejects.toThrow('Incomplete Yahav');
+            expect(mockClient.query).toHaveBeenCalledWith('ROLLBACK');
+            expect(mockClient.query).not.toHaveBeenCalledWith('COMMIT');
+        });
+
+        it.each([true, false])('requires agreement including repeated postings (matches=%s)', async matches => {
+            mockClient.query.mockImplementation(async (sql: string) =>
+                sql.includes('WITH captured') ? { rows: [{ matches }] } : { rows: [], rowCount: 0 });
+            const run = processScrapedAccounts({
+                client: mockClient, companyId: 'yahav', credentialId: 1, isBank: true,
+                categorizationRules: [], categoryMappings: {}, billingCycleStartDay: 1,
+                updateCategoryOnRescrape: false,
+                accounts: [{ accountNumber: '1234', balance: 7, txns: [
+                    { date: '2026-12-01', description: 'A', chargedAmount: 5, originalCurrency: 'ILS' },
+                    { date: '2026-12-01', description: 'B', chargedAmount: 2, originalCurrency: 'ILS' }
+                ] }]
+            });
+            if (matches) await run;
+            else await expect(run).rejects.toThrow('Incomplete Yahav ledger reconciliation');
+            expect(mockClient.query).toHaveBeenCalledWith(expect.stringContaining('EXCEPT ALL'),
+                ['1234', expect.stringContaining('2026-12-01')]);
+            expect(mockClient.query).toHaveBeenLastCalledWith(matches ? 'COMMIT' : 'ROLLBACK');
+        });
+
         it('should pass balance from account to claimCardOwnership', async () => {
             const mockAccounts = [
                 {

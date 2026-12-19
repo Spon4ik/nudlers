@@ -62,6 +62,7 @@
     "documentTitleSummary": "Nudlers | Summary",
     "documentTitleRange": "Nudlers | {{start}} - {{end}}",
     "documentTitleMonth": "Nudlers | {{month}} {{year}}",
+    "foreignExcluded": "Transactions excluded from this total because they were billed in another currency: {{count}}",
     "totalCardSpend": "Total Card Spend",
     "setBudget": "Set Budget",
     "setBudgetPlaceholder": "Set Budget...",
@@ -129,6 +130,8 @@
     "errorGeneric": "An error occurred"
   },
   "projection": {
+    "missingBalance": "Forecast unavailable. Sync your bank to obtain a balance for every visible bank account.",
+    "loadFailed": "Could not load the forecast. Try again.",
     "title": "Financial Forecast",
     "description": "30-day balance projection and scheduled movements",
     "horizonLabel": "Days ahead",

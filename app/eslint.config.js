@@ -5,6 +5,8 @@ import nextConfig from "eslint-config-next/core-web-vitals";
 
 import tseslint from "typescript-eslint";
 
+const reactFiles = nextConfig.find(config => config.plugins?.["react-hooks"]).files;
+
 const eslintConfig = [...nextConfig, {
     files: ["**/*.ts", "**/*.tsx"],
     plugins: {
@@ -28,6 +30,7 @@ const eslintConfig = [...nextConfig, {
         "@typescript-eslint/no-explicit-any": "off"
     }
 }, {
+    files: reactFiles,
     rules: {
         "react/no-unescaped-entities": "off",
     },
@@ -37,6 +40,7 @@ const eslintConfig = [...nextConfig, {
         "storybook/no-renderer-packages": "off"
     }
 }, {
+    files: reactFiles,
     rules: {
         "react-hooks/preserve-manual-memoization": "off",
         "react-hooks/immutability": "warn",

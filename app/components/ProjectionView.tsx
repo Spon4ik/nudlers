@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Box, Typography, CircularProgress, Chip, IconButton, Tooltip as MuiTooltip } from '@mui/material';
 import { useTheme } from '@mui/material/styles';
 import { LineChart } from '@mui/x-charts/LineChart';
+import Alert from '@mui/material/Alert';
 import PageHeader from './PageHeader';
 import TimelineIcon from '@mui/icons-material/Timeline';
 import CreditCardIcon from '@mui/icons-material/CreditCard';
@@ -521,6 +522,7 @@ export const ProjectionViewContent: React.FC<ProjectionViewContentProps> = ({
 
 const ProjectionView: React.FC = () => {
     const { t } = useTranslation('views');
+    const [failure, setFailure] = useState<'missing' | 'failed' | null>(null);
     const [loading, setLoading] = useState(true);
     const [data, setData] = useState<ProjectionData[]>([]);
     const [accounts, setAccounts] = useState<ProjectionViewContentProps['accounts']>([]);
@@ -543,9 +545,15 @@ const ProjectionView: React.FC = () => {
         try {
             const res = await fetch('/api/reports/projection');
             const result = await res.json();
+            if (!res.ok) {
+                setFailure(result.error === 'BANK_BALANCE_UNAVAILABLE' ? 'missing' : 'failed');
+                return;
+            }
+            setFailure(null);
             setData(result.projection);
             setAccounts(result.accounts);
         } catch (err) {
+            setFailure('failed');
             console.error('Failed to fetch projection', err);
         } finally {
             setLoading(false);
@@ -639,6 +647,10 @@ const ProjectionView: React.FC = () => {
             fetchCategories();
         });
     }, []);
+
+    if (!loading && failure) {
+        return <Alert severity="warning">{t(failure === 'missing' ? 'projection.missingBalance' : 'projection.loadFailed')}</Alert>;
+    }
 
     return (
         <ProjectionViewContent
