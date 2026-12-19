@@ -1669,7 +1669,10 @@ export async function processScrapedAccounts({
       }
 
       for (const txn of account.txns) {
-        if (onTransactionProcessed && onTransactionProcessed(null, null, txn) === false) break;
+        if (onTransactionProcessed && onTransactionProcessed(null, null, txn) === false) {
+          if (companyId === 'yahav') throw new Error('Incomplete Yahav import');
+          break;
+        }
         stats.transactions++;
         if (isBank) stats.bankTransactions++;
 
@@ -1726,6 +1729,32 @@ export async function processScrapedAccounts({
         if (onTransactionProcessed) {
           onTransactionProcessed(reportItem, insertResult);
         }
+      }
+
+      // A matching last date alone cannot detect a missing posting on the same day.
+      if (companyId === 'yahav' && Number.isFinite(account.balance) && account.txns.length) {
+        const captured = account.txns.map(t => ({
+          day: israeliCalendarDate(t.date), amount: t.chargedAmount, description: t.description
+        }));
+        if (captured.some(r => !r.day || !Number.isFinite(r.amount) || !r.description)) {
+          throw new Error('Incomplete Yahav posting evidence');
+        }
+        const result = await client.query(`WITH captured AS (
+            SELECT day, amount, regexp_replace(description, U&'[[:space:]\\200e\\200f\\202a-\\202e]', '', 'g')
+            FROM jsonb_to_recordset($2::jsonb) AS r(day date, amount numeric, description text)
+          ), posted AS (
+            SELECT date, CASE WHEN charged_currency = 'ILS' AND status = 'completed' THEN price::numeric END,
+                   regexp_replace(name::text, U&'[[:space:]\\200e\\200f\\202a-\\202e]', '', 'g')
+            FROM transactions
+            WHERE vendor = 'yahav' AND account_number = $1
+              AND date >= (SELECT min(day) FROM captured)
+          )
+          SELECT NOT EXISTS (
+            (TABLE captured EXCEPT ALL TABLE posted)
+            UNION ALL
+            (TABLE posted EXCEPT ALL TABLE captured)
+          ) AS matches`, [account.accountNumber, JSON.stringify(captured)]);
+        if (result.rows[0]?.matches !== true) throw new Error('Incomplete Yahav ledger reconciliation');
       }
     }
 
