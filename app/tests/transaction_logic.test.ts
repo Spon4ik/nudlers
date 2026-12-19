@@ -30,15 +30,15 @@ describe('Transaction Logic Tests', () => {
         });
 
         it('should use previous month for processed_date on the startDay', () => {
-            // New logic: processed_date on startDay belongs to startDay month (Current Month)
-            // Correction: For Credit Card Charges (processed_date != date), if date is 10th (Start Day),
-            // it usually pays for the PREVIOUS cycle. So strictly greater > 10 means Current.
-            // 10 itself -> Previous.
             const sql = getBillingCycleSql(10, 't.date', 't.processed_date');
-            expect(sql).toContain('WHEN t.processed_date IS NOT NULL AND t.processed_date != t.date');
-            expect(sql).toContain('WHEN EXTRACT(DAY FROM t.processed_date) > 10');
-            // logic is: > 10 -> processed_date (no interval)
-            // <= 10 -> processed_date - 1 month
+            expect(sql).toContain("t.vendor = 'isracard' AND t.transaction_type = 'credit_card'");
+            expect(sql).toContain('COALESCE(t.issuer_processed_date, t.processed_date) ELSE t.processed_date');
+            expect(sql).toContain('END) != t.date');
+            expect(sql).toContain('END)) > 10');
+        });
+
+        it('uses the same issuer fallback for unaliased reports', () => {
+            expect(getBillingCycleSql(10)).toContain('COALESCE(issuer_processed_date, processed_date) ELSE processed_date');
         });
     });
 

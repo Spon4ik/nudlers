@@ -1,18 +1,11 @@
-/**
- * Generates a SQL fragment to determine the "Effective Billing Month" (YYYY-MM) for a transaction.
- * 
- * Logic:
- * 1. If processed_date exists, use it.
- * 2. If processed_date is NULL:
- *    - If transaction day >= startDay: It belongs to next month's bill.
- *    - If transaction day < startDay: It belongs to this month's bill.
- * 
- * @param {number} startDay - The billing cycle start day (default 10)
- * @param {string} dateCol - The name of the date column (default 'date')
- * @param {string} processedDateCol - The name of the processed_date column (default 'processed_date')
- * @returns {string} The SQL fragment returning a 'YYYY-MM' string
- */
+/** Return the start month of a billing cycle. A distinct payment on the cutoff closes the prior cycle. */
 export function getBillingCycleSql(startDay = 10, dateCol = 'date', processedDateCol = 'processed_date') {
+    // Keep bank cash flow and legacy rows on their original processing dates.
+    const prefix = processedDateCol === 't.processed_date' ? 't.' : '';
+    if (processedDateCol === prefix + 'processed_date') {
+        processedDateCol = `(CASE WHEN ${prefix}vendor = 'isracard' AND ${prefix}transaction_type = 'credit_card'
+            THEN COALESCE(${prefix}issuer_processed_date, ${processedDateCol}) ELSE ${processedDateCol} END)`;
+    }
     return `
         TO_CHAR(
             CASE 
