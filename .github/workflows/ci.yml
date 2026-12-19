@@ -10,7 +10,6 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   code-scan:
@@ -63,7 +62,7 @@ jobs:
 
   build:
     if: github.event_name == 'push' && !github.event.repository.fork
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     permissions:
       contents: read
       packages: write
@@ -72,6 +71,9 @@ jobs:
       matrix:
         platform: [linux/amd64, linux/arm64]
     steps:
+      - name: Normalize the registry repository name
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -80,9 +82,6 @@ jobs:
         run: echo "pair=${platform//\//-}" >> $GITHUB_OUTPUT
         env:
           platform: ${{ matrix.platform }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -127,6 +126,9 @@ jobs:
       contents: read
       packages: write
     steps:
+      - name: Normalize the registry repository name
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
       - name: Extract branch name
         id: branch_name
         run: echo "branch=${GITHUB_REF##*/}" >> $GITHUB_OUTPUT
@@ -158,15 +160,14 @@ jobs:
   smoke-test:
     if: github.event_name == 'push' && !github.event.repository.fork
     needs: [push-manifest]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
         platform: [linux/amd64, linux/arm64]
     steps:
-      - name: Set up QEMU
-        if: matrix.platform == 'linux/arm64'
-        uses: docker/setup-qemu-action@v3
+      - name: Normalize the registry repository name
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
       - name: Extract branch name
         id: branch_name
