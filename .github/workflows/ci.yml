@@ -62,7 +62,7 @@ jobs:
         run: cd app && npm test
 
   build:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !github.event.repository.fork
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -120,7 +120,7 @@ jobs:
           retention-days: 1
 
   push-manifest:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !github.event.repository.fork
     needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
@@ -156,7 +156,7 @@ jobs:
             $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)
 
   smoke-test:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && !github.event.repository.fork
     needs: [push-manifest]
     runs-on: ubuntu-latest
     strategy:
