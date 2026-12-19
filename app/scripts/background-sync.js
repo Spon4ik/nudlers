@@ -81,7 +81,7 @@ async function runBackgroundSync() {
             const rawCredentials = {
                 username: row.username ? decrypt(row.username) : null,
                 password: row.password ? decrypt(row.password) : null,
-                id: row.id_number ? decrypt(row.id_number) : null,
+                [row.vendor === 'yahav' ? 'nationalID' : 'id']: row.id_number ? decrypt(row.id_number) : null,
                 card6Digits: row.card6_digits ? decrypt(row.card6_digits) : null,
                 bank_account_number: row.bank_account_number
             };

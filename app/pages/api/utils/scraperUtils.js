@@ -243,6 +243,12 @@ export function prepareCredentials(vendor, rawCredentials) {
     ...rest
   } = rawCredentials;
 
+  if (vendor === 'yahav') {
+    // Never substitute an account number or the credential row key for a national ID.
+    const nationalID = rawCredentials.nationalID ?? rawCredentials.id_number;
+    return { username, password, nationalID: typeof nationalID === 'string' ? nationalID.trim() : '' };
+  }
+
   const credentials = { ...rest };
 
   // Hapoalim requires userCode (not username)
@@ -287,6 +293,15 @@ export function prepareCredentials(vendor, rawCredentials) {
  * Validate credentials for a specific vendor
  */
 export function validateCredentials(credentials, vendor) {
+  if (vendor === 'yahav') {
+    const { username, password, nationalID } = credentials;
+    if (typeof username !== 'string' || !/^[A-Za-z0-9]+$/.test(username)
+        || typeof password !== 'string' || !password.trim() || password.trim() === '[LOCKED]'
+        || typeof nationalID !== 'string' || !/^[0-9]{9}$/.test(nationalID)) {
+      throw new Error('Check Yahav username, password and 9-digit national ID before syncing.');
+    }
+    return;
+  }
   if (vendor === 'hapoalim') {
     if (!credentials.userCode || !credentials.password) {
       throw new Error(`Invalid credentials for ${vendor}: userCode and password are required.`);
@@ -1528,7 +1543,9 @@ export async function getBillingCycleStartDay(client) {
   return result.rows.length > 0 ? parseInt(result.rows[0].value, 10) || 10 : 10;
 }
 
-export async function getScrapeRetries(client) {
+export async function getScrapeRetries(client, vendor = '') {
+  // A failed interactive bank prompt must never start a second login.
+  if (vendor === 'yahav' || process.env.SCRAPER_RETRIES === '0') return 0;
   const result = await client.query(FETCH_SETTING_SQL, [APP_SETTINGS_KEYS.SCRAPE_RETRIES]);
   const value = result.rows.length > 0 ? parseInt(result.rows[0].value, 10) : DEFAULT_SCRAPE_RETRIES;
 

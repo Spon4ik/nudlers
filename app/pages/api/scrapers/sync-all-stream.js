@@ -90,7 +90,7 @@ export default async function handler(req, res) {
             credentials: {
                 username: row.username ? decrypt(row.username) : null,
                 password: row.password ? decrypt(row.password) : null,
-                id: row.id_number ? decrypt(row.id_number) : null,
+                [row.vendor === 'yahav' ? 'nationalID' : 'id']: row.id_number ? decrypt(row.id_number) : null,
                 card6Digits: row.card6_digits ? decrypt(row.card6_digits) : null,
                 bank_account_number: row.bank_account_number
             }
@@ -110,7 +110,7 @@ export default async function handler(req, res) {
         const categorizationRules = await loadCategorizationRules(client);
         const categoryMappings = await loadCategoryMappings(client);
         const billingCycleStartDay = await getBillingCycleStartDay(client);
-        const maxRetries = await getScrapeRetries(client);
+        const configuredRetries = await getScrapeRetries(client);
 
         const totalStats = {
             savedTransactions: 0,
@@ -121,11 +121,12 @@ export default async function handler(req, res) {
             scraperCategories: 0
         };
 
-        logger.info({ maxRetries }, '[Sync All Stream] Retry settings loaded');
+        logger.info({ configuredRetries }, '[Sync All Stream] Retry settings loaded');
 
         // 2. Loop through accounts
         for (let i = 0; i < accounts.length; i++) {
             const account = accounts[i];
+            const maxRetries = account.vendor === 'yahav' ? 0 : configuredRetries;
             sendSSE(res, 'account_start', {
                 index: i,
                 id: account.id,
@@ -155,6 +156,7 @@ export default async function handler(req, res) {
 
             for (let attempt = 0; attempt <= maxRetries; attempt++) {
                 try {
+                    if (account.vendor === 'yahav') validateCredentials(scraperCredentials, account.vendor);
                     if (attempt > 0) {
                         // Calculate exponential backoff: 5s, 10s, 20s, etc.
                         const retryDelay = Math.min(5000 * Math.pow(2, attempt - 1), 60000);

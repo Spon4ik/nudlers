@@ -102,7 +102,7 @@ async function handler(req, res) {
     auditId = await insertScrapeAudit(client, triggeredBy, options.companyId, new Date(options.startDate));
 
     // Get retry settings
-    const maxRetries = await getScrapeRetries(client);
+    const maxRetries = await getScrapeRetries(client, options.companyId);
     logger.info({ maxRetries }, '[Scraper Handler] Retry settings loaded');
 
     let result;

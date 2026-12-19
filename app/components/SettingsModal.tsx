@@ -366,7 +366,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) => {
             ? false // Default to false if not set (matches backend behavior)
             : parseBool(data.settings.scraper_log_http_requests),
           update_category_on_rescrape: parseBool(data.settings.update_category_on_rescrape),
-          scrape_retries: parseInt(data.settings.scrape_retries) || 3,
+          scrape_retries: parseInt(data.settings.scrape_retries, 10) >= 0 ? parseInt(data.settings.scrape_retries, 10) : 3,
           ai_base_url: (data.settings.ai_base_url || 'https://openrouter.ai/api/v1').replace(/"/g, ''),
           ai_api_key: (data.settings.ai_api_key || data.settings.gemini_api_key || '').replace(/"/g, ''),
           ai_model: (data.settings.ai_model || 'google/gemini-2.5-flash').replace(/"/g, ''),

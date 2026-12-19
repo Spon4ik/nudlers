@@ -48,6 +48,7 @@ interface ScraperConfig {
   };
   credentials: {
     id?: string;
+    nationalID?: string;
     card6Digits?: string;
     password?: string;
     username?: string;
@@ -609,6 +610,13 @@ export default function ScrapeModal({ open, onClose, onSuccess, initialConfig }:
             helperText={t('form.userCodeHelper')}
             required
           />
+        </>
+      ) : config.options.companyId === 'yahav' ? (
+        <>
+          <TextField fullWidth label={t('form.usernameLabel')} value={config.credentials.username || ''}
+            onChange={(e) => handleConfigChange('credentials.username', e.target.value)} />
+          <TextField fullWidth label={t('form.idLabel')} value={config.credentials.nationalID || ''}
+            onChange={(e) => handleConfigChange('credentials.nationalID', e.target.value)} />
         </>
       ) : STANDARD_BANK_VENDORS.includes(config.options.companyId) ? (
         <>
